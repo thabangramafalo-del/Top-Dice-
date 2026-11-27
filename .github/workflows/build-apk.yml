@@ -1,4 +1,4 @@
-name: Build WebView Game APK
+name: Build Capacitor Android APK
 
 on:
   push:
@@ -17,134 +17,28 @@ jobs:
         with:
           node-version: '20'
 
-      - name: Build Web Game (Vite)
-        run: |
-          npm install
-          npm run build
-
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Create WebView Android Shell
+      - name: Install dependencies and build web app
         run: |
-          mkdir -p app/src/main/java/com/example/topdice app/src/main/assets/game
-          cp -r dist/* app/src/main/assets/game/
+          npm install
+          npm run build
 
-          cat << 'EOF' > settings.gradle
-          rootProject.name = "TopDice"
-          include ':app'
-          EOF
-
-          cat << 'EOF' > build.gradle
-          buildscript {
-            repositories {
-              google()
-              mavenCentral()
-            }
-            dependencies {
-              classpath 'com.android.tools.build:gradle:8.5.2'
-            }
-          }
-          allprojects {
-            repositories {
-              google()
-              mavenCentral()
-            }
-          }
-          EOF
-
-          cat << 'EOF' > app/build.gradle
-          plugins {
-            id 'com.android.application'
-          }
-          android {
-            namespace 'com.example.topdice'
-            compileSdk 35
-            defaultConfig {
-              applicationId "com.example.topdice"
-              minSdk 29
-              targetSdk 35
-              versionCode 1
-              versionName "1.0"
-            }
-            buildTypes {
-              release {
-                minifyEnabled false
-              }
-            }
-          }
-          EOF
-
-          cat << 'EOF' > app/src/main/AndroidManifest.xml
-          <?xml version="1.0" encoding="utf-8"?>
-          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-            <uses-permission android:name="android.permission.INTERNET" />
-            <application
-              android:label="Top Dice"
-              android:usesCleartextTraffic="true"
-              android:hardwareAccelerated="true">
-              <activity
-                android:name=".MainActivity"
-                android:exported="true"
-                android:configChanges="orientation|screenSize|keyboardHidden">
-                <intent-filter>
-                  <action android:name="android.intent.action.MAIN" />
-                  <category android:name="android.intent.category.LAUNCHER" />
-                </intent-filter>
-              </activity>
-            </application>
-          </manifest>
-          EOF
-
-          cat << 'EOF' > app/src/main/java/com/example/topdice/MainActivity.java
-          package com.example.topdice;
-
-          import android.app.Activity;
-          import android.os.Bundle;
-          import android.webkit.WebChromeClient;
-          import android.webkit.WebSettings;
-          import android.webkit.WebView;
-          import android.webkit.WebViewClient;
-
-          public class MainActivity extends Activity {
-            private WebView webView;
-
-            @Override
-            protected void onCreate(Bundle savedInstanceState) {
-              super.onCreate(savedInstanceState);
-              webView = new WebView(this);
-              setContentView(webView);
-
-              WebSettings settings = webView.getSettings();
-              settings.setJavaScriptEnabled(true);
-              settings.setDomStorageEnabled(true);
-              settings.setAllowFileAccess(true);
-              settings.setMediaPlaybackRequiresUserGesture(false);
-              webView.setWebViewClient(new WebViewClient());
-              webView.setWebChromeClient(new WebChromeClient());
-
-              webView.loadUrl("file:///android_asset/game/index.html");
-            }
-
-            @Override
-            public void onBackPressed() {
-              if (webView != null && webView.canGoBack()) {
-                webView.goBack();
-              } else {
-                super.onBackPressed();
-              }
-            }
-          }
-          EOF
+      - name: Sync Capacitor Android
+        run: npx cap sync android
 
       - name: Build Debug APK
-        run: gradle assembleDebug --no-daemon
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
 
       - name: Upload Game APK
         uses: actions/upload-artifact@v4
         with:
-          name: Top-Dice-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: Top-Dice-Capacitor-APK
+          path: android/app/build/outputs/apk/debug/app-debug.apk
