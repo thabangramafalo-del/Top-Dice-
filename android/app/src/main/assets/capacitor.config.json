@@ -1,0 +1,8 @@
+{
+	"appId": "com.thabang.topdice",
+	"appName": "Top Dice",
+	"webDir": "dist",
+	"android": {
+		"allowMixedContent": true
+	}
+}
