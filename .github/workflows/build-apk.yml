@@ -28,9 +28,6 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android SDK & Gradle
-        uses: android-actions/setup-android@v3
-
       - name: Create WebView Android Shell
         run: |
           mkdir -p app/src/main/java/com/example/topdice app/src/main/assets/game
