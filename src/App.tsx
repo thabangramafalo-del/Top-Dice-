@@ -4,7 +4,7 @@
  */
 
 import React, { useState, useEffect, useCallback, useRef } from 'react';
-import { motion, AnimatePresence } from 'motion/react';
+import { motion, AnimatePresence, MotionConfig } from 'motion/react';
 import {
   Card as CardType,
   Suit,
@@ -14,6 +14,8 @@ import {
   Difficulty,
   DealPhase,
   ScoreboardDB,
+  AppSettings,
+  PermissionRecord,
 } from './types';
 import {
   RefreshCw,
@@ -35,22 +37,37 @@ import {
   BookOpen,
   Brain,
   Sparkles,
+  Settings,
+  Play,
+  AlertTriangle,
 } from 'lucide-react';
 import { Card } from './components/Card';
 import { HowToPlay } from './components/HowToPlay';
 import { ScoreboardView } from './components/ScoreboardView';
+import { SettingsView } from './components/SettingsView';
+import { PermissionsModal } from './components/PermissionsModal';
 import {
   DIFFICULTIES,
   MoveObservation,
+  SavedMidGame,
+  clearSavedMidGame,
   clearScoreboardStatsOnly,
+  loadPermissions,
+  loadSavedMidGame,
   loadScoreboardDB,
   loadScoreboardSync,
+  loadSettings,
   recordGameResult,
+  saveMidGame,
+  savePermissions,
+  saveSettings,
+  touchLastPlayed,
   updateLegendaryLearning,
 } from './db/localDatabase';
 import {
   analyzeDeckState,
   buildMoveSignature,
+  canStepUpBuild,
   cardsPointTotal,
   chooseAiMove,
   packBuildCards,
@@ -60,11 +77,13 @@ import {
   announceGameOver,
   announceTake,
   announceThrow,
-  isSoundEnabled,
+  applyKeepScreenOn,
   playCardTap,
   playDealTick,
   playShuffleTick,
+  setMusicEnabled,
   setSoundEnabled,
+  setVibrateEnabled,
   setVoiceEnabled,
   stopSpeech,
 } from './utils/audio';
@@ -159,6 +178,7 @@ interface BuildOption {
   targetValue: number;
   baseCards: CardType[];
   addedGroups: CardType[][];
+  trailingCards?: CardType[];
   consumedTableIds: string[];
   consumesOpponentTop: boolean;
 }
@@ -185,13 +205,60 @@ export default function App() {
     p1GamesWon: 0,
     p2GamesWon: 0,
     lastWinner: null,
+    lastMoveBanner: undefined,
   });
 
   const [scoreboardDB, setScoreboardDB] = useState<ScoreboardDB>(() => loadScoreboardSync());
+  const [appSettings, setAppSettings] = useState<AppSettings>(() => loadSettings());
+  const [permissions, setPermissions] = useState<PermissionRecord>(() => loadPermissions());
+  const [savedMidGame, setSavedMidGame] = useState<SavedMidGame | null>(() => loadSavedMidGame());
+  const [pendingLeaveAction, setPendingLeaveAction] = useState<null | {
+    type: 'home' | 'back' | 'restart';
+  }>(null);
+  const [systemPrefersLight, setSystemPrefersLight] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia
+      ? window.matchMedia('(prefers-color-scheme: light)').matches
+      : false
+  );
+  const [viewport, setViewport] = useState(() => ({
+    width: typeof window !== 'undefined' ? window.innerWidth : 390,
+    height: typeof window !== 'undefined' ? window.innerHeight : 844,
+  }));
+
+  useEffect(() => {
+    const updateViewport = () => {
+      setViewport({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('orientationchange', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('orientationchange', updateViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: light)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersLight(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  const isLight =
+    appSettings.appearance === 'light' ||
+    (appSettings.appearance === 'system' && systemPrefersLight);
+
+  const isCompactHeight = viewport.height < 690;
+  const isNarrowWidth = viewport.width < 370;
+  const isTabletOrDesktop = viewport.width >= 640 && viewport.height >= 760;
+  const adaptiveCardSize: 'xs' | 'sm' | 'md' =
+    isCompactHeight || isNarrowWidth ? 'xs' : isTabletOrDesktop ? 'md' : 'sm';
+  const oppCardSize: 'xs' | 'sm' = isCompactHeight || isNarrowWidth ? 'xs' : 'sm';
   const [selectedDifficulty, setSelectedDifficulty] = useState<Difficulty>('normal');
   const [dealPhase, setDealPhase] = useState<DealPhase>('ready');
   const [dealtPerPlayer, setDealtPerPlayer] = useState<number>(10);
-  const [audioOn, setAudioOn] = useState<boolean>(true);
+  const [audioOn, setAudioOn] = useState<boolean>(() => loadSettings().sound);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [buildChoice, setBuildChoice] = useState<{
     handCard: CardType;
@@ -203,6 +270,16 @@ export default function App() {
   const gameRecordedRef = useRef<boolean>(false);
   const announcedGameIdRef = useRef<string>('');
   const dealTimersRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    saveSettings(appSettings);
+    setSoundEnabled(appSettings.sound);
+    setVoiceEnabled(appSettings.sound);
+    setVibrateEnabled(appSettings.vibrate);
+    setMusicEnabled(appSettings.music);
+    applyKeepScreenOn(appSettings.keepScreenOn);
+    setAudioOn(appSettings.sound);
+  }, [appSettings]);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -218,6 +295,19 @@ export default function App() {
     loadScoreboardDB().then((db) => setScoreboardDB(db));
   }, []);
 
+  // Auto-save mid-game state while playing; clear when game ends
+  useEffect(() => {
+    if (gameState.phase === 'playing') {
+      saveMidGame(gameState, observationsRef.current);
+      touchLastPlayed();
+    } else if (gameState.phase === 'ended') {
+      clearSavedMidGame();
+      setSavedMidGame(null);
+    } else if (gameState.phase === 'start_page') {
+      setSavedMidGame(loadSavedMidGame());
+    }
+  }, [gameState]);
+
   const clearDealTimers = useCallback(() => {
     dealTimersRef.current.forEach((id) => window.clearTimeout(id));
     dealTimersRef.current = [];
@@ -229,12 +319,21 @@ export default function App() {
 
   const startDealAnimation = useCallback(() => {
     clearDealTimers();
+    if (appSettings.powerMode === 'battery_saver') {
+      // Battery Saver skips prolonged multi-stage animation
+      setDealPhase('ready');
+      setDealtPerPlayer(10);
+      playCardTap();
+      return;
+    }
+
+    const paceScale = appSettings.powerMode === 'performance' ? 0.78 : 1;
     setDealPhase('shuffling');
     setDealtPerPlayer(0);
 
     // Shuffle ticks during visual riffle
     for (let s = 0; s < 5; s++) {
-      const tid = window.setTimeout(() => playShuffleTick(), s * 160);
+      const tid = window.setTimeout(() => playShuffleTick(), Math.round(s * 160 * paceScale));
       dealTimersRef.current.push(tid);
     }
 
@@ -245,7 +344,7 @@ export default function App() {
         const dt = window.setTimeout(() => {
           setDealtPerPlayer(count);
           playDealTick();
-        }, count * 110);
+        }, Math.round(count * 110 * paceScale));
         dealTimersRef.current.push(dt);
       }
 
@@ -255,14 +354,14 @@ export default function App() {
         playCardTap();
         const readyTimer = window.setTimeout(() => {
           setDealPhase('ready');
-        }, 420);
+        }, Math.round(420 * paceScale));
         dealTimersRef.current.push(readyTimer);
-      }, 10 * 110 + 220);
+      }, Math.round((10 * 110 + 220) * paceScale));
       dealTimersRef.current.push(revealTimer);
-    }, 950);
+    }, Math.round(950 * paceScale));
 
     dealTimersRef.current.push(startDealingTimer);
-  }, [clearDealTimers]);
+  }, [clearDealTimers, appSettings.powerMode]);
 
   const calculateScore = (captured: CardType[]) => {
     let score = 0;
@@ -335,7 +434,9 @@ export default function App() {
       gameRecordedRef.current = false;
       announcedGameIdRef.current = '';
       setBuildChoice(null);
+      setPendingLeaveAction(null);
       stopSpeech();
+      touchLastPlayed();
 
       setGameState((prev) => ({
         ...prev,
@@ -359,6 +460,8 @@ export default function App() {
         p1GamesWon: preserveMatchTotals ? prev.p1GamesWon : 0,
         p2GamesWon: preserveMatchTotals ? prev.p2GamesWon : 0,
         lastWinner: preserveMatchTotals ? prev.lastWinner : null,
+        lastMoveBanner:
+          starter === 'player1' ? 'Match started • Your turn' : 'Match started • Opponent starts',
       }));
 
       startDealAnimation();
@@ -366,9 +469,55 @@ export default function App() {
     [startDealAnimation]
   );
 
-  // Startup Screen Animation (unchanged 500ms sorted reveal)
+  const resumeSavedGame = useCallback(() => {
+    const saved = loadSavedMidGame();
+    if (!saved) return;
+    clearDealTimers();
+    stopSpeech();
+    setBuildChoice(null);
+    setPendingLeaveAction(null);
+    observationsRef.current = [...saved.observations];
+    gameRecordedRef.current = false;
+    announcedGameIdRef.current = '';
+    setDealPhase('ready');
+    setDealtPerPlayer(10);
+    touchLastPlayed();
+    setGameState({
+      ...saved.gameState,
+      phase: 'playing',
+      selectedHandCardId: null,
+      selectedTableCardIds: [],
+      selectedBuildId: null,
+      lastMoveBanner: saved.gameState.lastMoveBanner ?? 'Resumed saved match',
+    });
+  }, [clearDealTimers]);
+
+  const handleGrantPermissions = useCallback(() => {
+    window.AndroidDevice?.requestPermissions?.();
+    const now = Date.now();
+    const next: PermissionRecord = {
+      granted: true,
+      grantedAt: now,
+      lastPlayedAt: now,
+    };
+    savePermissions(next);
+    setPermissions(next);
+    playCardTap();
+  }, []);
+
+  const handleResetPermissions = useCallback(() => {
+    const next: PermissionRecord = {
+      granted: false,
+      grantedAt: null,
+      lastPlayedAt: permissions.lastPlayedAt,
+    };
+    savePermissions(next);
+    setPermissions(next);
+  }, [permissions.lastPlayedAt]);
+
+  // Startup Screen Animation (unchanged 500ms sorted reveal + Aurora color transition to Home)
   const [startupPhase, setStartupPhase] = useState<
-    'none' | 'typing-studio' | 'typing-game' | 'show-card' | 'done'
+    'none' | 'typing-studio' | 'typing-game' | 'show-card' | 'aurora' | 'done'
   >('none');
   const [typedStudio, setTypedStudio] = useState<string[]>(Array(16).fill(''));
   const [typedGame, setTypedGame] = useState<string[]>(Array(8).fill(''));
@@ -421,18 +570,25 @@ export default function App() {
   useEffect(() => {
     if (startupPhase === 'show-card') {
       const timer = window.setTimeout(() => {
-        setStartupPhase('done');
         setGameState((prev) => ({ ...prev, phase: 'start_page' }));
+        setStartupPhase('aurora');
       }, 2000);
+      return () => window.clearTimeout(timer);
+    }
+    if (startupPhase === 'aurora') {
+      const timer = window.setTimeout(() => {
+        setStartupPhase('done');
+      }, 1250);
       return () => window.clearTimeout(timer);
     }
   }, [startupPhase]);
 
-  // System Back / Home / Gesture Navigation Integration
-  const goToHome = useCallback(() => {
+  // System Back / Home / Gesture Navigation + Quit Loss Confirmation
+  const performGoToHome = useCallback(() => {
     clearDealTimers();
     stopSpeech();
     setBuildChoice(null);
+    setPendingLeaveAction(null);
     setDealPhase('ready');
     setGameState((prev) => ({
       ...prev,
@@ -443,34 +599,95 @@ export default function App() {
     }));
   }, [clearDealTimers]);
 
+  const recordForfeitLoss = useCallback(async () => {
+    clearSavedMidGame();
+    setSavedMidGame(null);
+    const updated = await recordGameResult(scoreboardDB, {
+      difficulty: gameState.difficulty,
+      p1Score: 0,
+      p2Score: 11,
+      winner: 'player2',
+      p1Cards: gameState.player1Captured.length,
+      p2Cards: gameState.player2Captured.length,
+    });
+    setScoreboardDB(updated);
+    showToast('Match forfeited — recorded as a loss.');
+  }, [
+    scoreboardDB,
+    gameState.difficulty,
+    gameState.player1Captured.length,
+    gameState.player2Captured.length,
+    showToast,
+  ]);
+
+  const requestLeaveMatch = useCallback(
+    (type: 'home' | 'back' | 'restart') => {
+      if (gameState.phase === 'playing') {
+        setPendingLeaveAction({ type });
+        return;
+      }
+      if (type === 'home') performGoToHome();
+      else if (type === 'restart') initGame('player1', gameState.difficulty, false);
+    },
+    [gameState.phase, gameState.difficulty, performGoToHome, initGame]
+  );
+
+  const confirmLeaveMatch = useCallback(async () => {
+    if (!pendingLeaveAction) return;
+    const actionType = pendingLeaveAction.type;
+    setPendingLeaveAction(null);
+    await recordForfeitLoss();
+    if (actionType === 'home') {
+      performGoToHome();
+    } else if (actionType === 'back') {
+      clearDealTimers();
+      stopSpeech();
+      setBuildChoice(null);
+      setDealPhase('ready');
+      setGameState((prev) => ({ ...prev, phase: 'mode_selection' }));
+    } else if (actionType === 'restart') {
+      initGame('player1', gameState.difficulty, false);
+    }
+  }, [pendingLeaveAction, recordForfeitLoss, performGoToHome, clearDealTimers, initGame, gameState.difficulty]);
+
+  const goToHome = useCallback(() => {
+    if (gameState.phase === 'playing') {
+      setPendingLeaveAction({ type: 'home' });
+      return;
+    }
+    performGoToHome();
+  }, [gameState.phase, performGoToHome]);
+
   const handleBackNavigation = useCallback((): boolean => {
     if (startupPhase !== 'done') return true;
+    if (pendingLeaveAction) {
+      setPendingLeaveAction(null);
+      return true;
+    }
     if (buildChoice) {
       setBuildChoice(null);
       return true;
     }
     if (gameState.phase === 'ended') {
-      goToHome();
+      performGoToHome();
       return true;
     }
     if (gameState.phase === 'playing') {
-      clearDealTimers();
-      stopSpeech();
-      setDealPhase('ready');
-      setGameState((prev) => ({ ...prev, phase: 'mode_selection' }));
+      setPendingLeaveAction({ type: 'back' });
       return true;
     }
     if (
       gameState.phase === 'mode_selection' ||
       gameState.phase === 'how_to_play' ||
-      gameState.phase === 'scoreboard'
+      gameState.phase === 'scoreboard' ||
+      gameState.phase === 'settings'
     ) {
       setGameState((prev) => ({ ...prev, phase: 'start_page' }));
       return true;
     }
     // On start_page, return false so Android exits cleanly
     return false;
-  }, [startupPhase, buildChoice, gameState.phase, goToHome, clearDealTimers]);
+  }, [startupPhase, pendingLeaveAction, buildChoice, gameState.phase, performGoToHome]);
 
   useEffect(() => {
     window.handleAndroidBack = handleBackNavigation;
@@ -497,8 +714,7 @@ export default function App() {
   const toggleAudio = () => {
     const next = !audioOn;
     setAudioOn(next);
-    setSoundEnabled(next);
-    setVoiceEnabled(next);
+    setAppSettings((prev) => ({ ...prev, sound: next }));
   };
 
   const toggleHandCard = (id: string) => {
@@ -658,8 +874,14 @@ export default function App() {
       return;
     }
 
-    const delay =
+    const baseDelay =
       gameState.difficulty === 'legendary' || gameState.difficulty === 'hard' ? 1150 : 1350;
+    const delay =
+      appSettings.powerMode === 'performance'
+        ? Math.round(baseDelay * 0.78)
+        : appSettings.powerMode === 'battery_saver'
+        ? Math.round(baseDelay * 1.15)
+        : baseDelay;
 
     const timer = window.setTimeout(() => {
       setGameState((prev) => {
@@ -688,7 +910,15 @@ export default function App() {
     }, delay);
 
     return () => window.clearTimeout(timer);
-  }, [gameState.turn, gameState.phase, gameState.difficulty, dealPhase, scoreboardDB.legendaryCache, nextTurn]);
+  }, [
+    gameState.turn,
+    gameState.phase,
+    gameState.difficulty,
+    dealPhase,
+    scoreboardDB.legendaryCache,
+    nextTurn,
+    appSettings.powerMode,
+  ]);
 
   useEffect(() => {
     if (gameState.turn === 'player2' && gameState.phase === 'playing' && dealPhase === 'ready') {
@@ -696,7 +926,7 @@ export default function App() {
     }
   }, [gameState.turn, gameState.phase, dealPhase, performAiTurn]);
 
-  // Auto-build inclusion preserving exact packing order (base first, then pairs)
+  // Auto-build inclusion preserving exact packing order (floor base first, then pairs, stolen opponent cards on top)
   const applyAutoBuild = (
     build: Build,
     tableCards: CardType[],
@@ -708,6 +938,7 @@ export default function App() {
     const targetValue = build.targetValue;
     const baseGroups: CardType[][] = [];
     const pairGroups: CardType[][] = [];
+    const trailingStolen: CardType[] = [];
 
     let changed = true;
     while (changed) {
@@ -721,11 +952,11 @@ export default function App() {
         changed = true;
       }
 
-      // 2. Steal opponent's top captured card if it matches targetValue
+      // 2. Steal opponent's top captured card if it matches targetValue -> goes on top (end), NEVER base
       if (remainingOpponent.length > 0) {
         const topOpponent = remainingOpponent[remainingOpponent.length - 1];
         if (topOpponent.value === targetValue) {
-          baseGroups.push([topOpponent]);
+          trailingStolen.push(topOpponent);
           remainingOpponent.pop();
           changed = true;
         }
@@ -761,25 +992,10 @@ export default function App() {
       }
     }
 
-    let orderedCards: CardType[];
-    if (isNewBuild) {
-      // Base single cards matching targetValue go at the very bottom/start,
-      // followed by the initial build cards, then any additional auto-paired groups!
-      const initialSingles = build.cards.filter(
-        (c) => c.value === targetValue && build.cards.length === 1
-      );
-      const initialGroup =
-        initialSingles.length === 0 && build.cards.length > 0
-          ? [[...build.cards].sort((a, b) => b.value - a.value)]
-          : [];
-      orderedCards = packBuildCards(
-        [],
-        [...baseGroups, ...initialSingles.map((c) => [c]), ...initialGroup, ...pairGroups],
-        targetValue
-      );
-    } else {
-      orderedCards = packBuildCards(build.cards, [...baseGroups, ...pairGroups], targetValue);
-    }
+    const packedPairs = pairGroups.flatMap((g) => [...g].sort((a, b) => b.value - a.value));
+    const orderedCards: CardType[] = isNewBuild
+      ? [...baseGroups.flat(), ...build.cards, ...packedPairs, ...trailingStolen]
+      : [...build.cards, ...baseGroups.flat(), ...packedPairs, ...trailingStolen];
 
     return {
       updatedBuild: { ...build, cards: orderedCards },
@@ -811,7 +1027,8 @@ export default function App() {
           const packed = packBuildCards(
             found.cards,
             [...option.baseCards.map((c) => [c]), ...option.addedGroups],
-            option.targetValue
+            option.targetValue,
+            option.trailingCards ?? []
           );
           baseBuild = { ...found, cards: packed };
         } else {
@@ -821,7 +1038,8 @@ export default function App() {
             cards: packBuildCards(
               [],
               [...option.baseCards.map((c) => [c]), ...option.addedGroups],
-              option.targetValue
+              option.targetValue,
+              option.trailingCards ?? []
             ),
             owner: 'player1',
           };
@@ -833,7 +1051,8 @@ export default function App() {
           cards: packBuildCards(
             [],
             [...option.baseCards.map((c) => [c]), ...option.addedGroups],
-            option.targetValue
+            option.targetValue,
+            option.trailingCards ?? []
           ),
           owner: 'player1',
         };
@@ -847,6 +1066,8 @@ export default function App() {
       );
 
       const knowledge = analyzeDeckState(prev);
+      const stoleOpp =
+        option.consumesOpponentTop || remainingOpponent.length < currentOpponent.length;
       observationsRef.current.push({
         actor: 'player1',
         signature: buildMoveSignature({
@@ -859,8 +1080,7 @@ export default function App() {
         action: 'build',
         immediatePoints: cardsPointTotal(updatedBuild.cards),
         immediateCards: updatedBuild.cards.length,
-        stoleFromOpponent:
-          option.consumesOpponentTop || remainingOpponent.length < currentOpponent.length,
+        stoleFromOpponent: stoleOpp,
         wasRound2FreedomThrow: false,
         wasRareBuildHold:
           knowledge.isRound2 &&
@@ -877,6 +1097,9 @@ export default function App() {
         builds: prev.builds.some((b) => b.id === updatedBuild.id)
           ? prev.builds.map((b) => (b.id === updatedBuild.id ? updatedBuild : b))
           : [...prev.builds, updatedBuild],
+        lastMoveBanner: stoleOpp
+          ? `You stole opponent's card & built ${option.targetValue}`
+          : `You built ${option.targetValue}`,
       });
     });
   };
@@ -939,6 +1162,7 @@ export default function App() {
         ...prev,
         player1Hand: prev.player1Hand.filter((c) => c.id !== prev.selectedHandCardId),
         tableCards: [...prev.tableCards, card],
+        lastMoveBanner: `You threw ${card.rank} down`,
       })
     );
   };
@@ -1071,6 +1295,9 @@ export default function App() {
       newState.player1Hand = prev.player1Hand.filter((c) => c.id !== prev.selectedHandCardId);
       newState.player1Captured = [...prev.player1Captured, ...capturedBundle];
       newState.lastCapturePlayer = 'player1';
+      newState.lastMoveBanner = stoleFromOpp
+        ? `You took ${targetValue} out & stole opponent's ${targetValue}`
+        : `You took ${targetValue} out`;
       return nextTurn(newState);
     });
   };
@@ -1089,10 +1316,23 @@ export default function App() {
     const topOpponent =
       opponentCaptured.length > 0 ? opponentCaptured[opponentCaptured.length - 1] : null;
 
+    const p1HasBuild = gameState.builds.some((b) => b.owner === 'player1');
+    const holdsTargetInHand = (val: number, excludingId: string) =>
+      gameState.player1Hand.some((c) => c.id !== excludingId && c.value === val);
+
     // Case 1: User selected an existing build
     if (gameState.selectedBuildId) {
       const build = gameState.builds.find((b) => b.id === gameState.selectedBuildId);
       if (build) {
+        if (build.owner !== 'player1' && p1HasBuild) {
+          showToast('You already have an active build! Only 1 build at a time is allowed.');
+          return;
+        }
+        if (!holdsTargetInHand(build.targetValue, handCard.id)) {
+          showToast(`You must hold a ${build.targetValue} in your hand to build ${build.targetValue}!`);
+          return;
+        }
+
         const addingValue = sumOfTable + handCard.value;
 
         // Adding directly to build (e.g., 7 from hand + 7 build, or 4 from hand + 3 floor -> 7 build)
@@ -1100,15 +1340,6 @@ export default function App() {
           addingValue === build.targetValue ||
           (sumOfTable === 0 && handCard.value === build.targetValue)
         ) {
-          const hasAnother =
-            gameState.player1Hand.filter((c) => c.value === build.targetValue).length >= 2;
-          if (!hasAnother) {
-            showToast(
-              `You must hold another ${build.targetValue} in hand to add to this build!`
-            );
-            return;
-          }
-
           const option: BuildOption = {
             type: 'addToBuild',
             label: `Add to Build ${build.targetValue}`,
@@ -1175,22 +1406,22 @@ export default function App() {
     if (tableCardsToBuild.length === 0 && !gameState.selectedBuildId) {
       const candidateOptions: BuildOption[] = [];
 
-      // Check every target card in hand (other than selected handCard) or own existing build
+      // Can only build a target number you actually hold in your hand!
       const possibleTargets = new Set<number>();
       gameState.player1Hand
         .filter((c) => c.id !== handCard.id && c.value > handCard.value)
         .forEach((c) => possibleTargets.add(c.value));
-      gameState.builds
-        .filter((b) => b.owner === 'player1' && b.targetValue > handCard.value)
-        .forEach((b) => possibleTargets.add(b.targetValue));
 
       for (const targetVal of possibleTargets) {
-        const needed = targetVal - handCard.value;
-        const floorMatch = gameState.tableCards.find((c) => c.value === needed);
-        const oppMatches = topOpponent && topOpponent.value === needed;
         const ownBuild = gameState.builds.find(
           (b) => b.owner === 'player1' && b.targetValue === targetVal
         );
+        // Only 1 build at a time: cannot start a new build of another number while holding an active build
+        if (!ownBuild && p1HasBuild) continue;
+
+        const needed = targetVal - handCard.value;
+        const floorMatch = gameState.tableCards.find((c) => c.value === needed);
+        const oppMatches = topOpponent && topOpponent.value === needed;
 
         if (floorMatch) {
           candidateOptions.push({
@@ -1230,7 +1461,7 @@ export default function App() {
         return;
       }
 
-      showToast('Select floor cards or a build to combine with your card.');
+      showToast('Select floor cards or a build matching a card in your hand.');
       return;
     }
 
@@ -1258,7 +1489,7 @@ export default function App() {
           )
         : null;
 
-    if (existingSumBuild) {
+    if (existingSumBuild && holdsTargetInHand(sumTarget, handCard.id)) {
       executeBuildOption(
         {
           type: 'sumExisting',
@@ -1278,6 +1509,7 @@ export default function App() {
 
     if (
       existingMultipleBuild &&
+      holdsTargetInHand(multipleTarget, handCard.id) &&
       (sumOfTable === multipleTarget ||
         tableCardsToBuild.every((c) => c.value === multipleTarget))
     ) {
@@ -1300,7 +1532,7 @@ export default function App() {
       return;
     }
 
-    if (existingStealBuild && topOpponent) {
+    if (existingStealBuild && topOpponent && holdsTargetInHand(stealTarget, handCard.id)) {
       executeBuildOption(
         {
           type: 'stealExisting',
@@ -1321,6 +1553,7 @@ export default function App() {
     if (
       existingMultipleStealBuild &&
       topOpponent &&
+      holdsTargetInHand(multipleStealTarget, handCard.id) &&
       sumOfTable === multipleStealTarget
     ) {
       executeBuildOption(
@@ -1337,6 +1570,12 @@ export default function App() {
         handCard,
         existingMultipleStealBuild.id
       );
+      return;
+    }
+
+    // Only 1 build at a time allowed!
+    if (p1HasBuild) {
+      showToast('You already have an active build! You can only build 1 number at a time.');
       return;
     }
 
@@ -1469,11 +1708,30 @@ export default function App() {
     const build = gameState.builds.find((b) => b.id === gameState.selectedBuildId);
     if (!build) return;
 
+    if (!canStepUpBuild(build)) {
+      showToast(
+        'Cannot step up! Only builds formed from combining numbers (like 6+2 or 5+3) can be stepped up.'
+      );
+      return;
+    }
+
     const tableCardsToInclude = gameState.tableCards.filter((c) =>
       gameState.selectedTableCardIds.includes(c.id)
     );
     const tableSum = tableCardsToInclude.reduce((acc, c) => acc + c.value, 0);
     const newValue = build.targetValue + handCard.value + tableSum;
+
+    const ownMatchingBuild = gameState.builds.find(
+      (b) => b.id !== build.id && b.owner === 'player1' && b.targetValue === newValue
+    );
+    const p1HasBuild = gameState.builds.some((b) => b.owner === 'player1');
+    // Allowed if it's your own build, you have no active build yet, OR stepping up opponent's build matches your existing build target (not a 2nd build)
+    if (build.owner !== 'player1' && p1HasBuild && !ownMatchingBuild) {
+      showToast(
+        'You already have an active build! Step up must match your existing build number.'
+      );
+      return;
+    }
 
     const isSteppingUpCard =
       handCard.rank === 'A' || (handCard.rank === '2' && handCard.suit === 'Spades');
@@ -1511,6 +1769,22 @@ export default function App() {
     announceBuild(newValue);
 
     setGameState((prev) => {
+      if (ownMatchingBuild) {
+        const mergedBuild: Build = {
+          ...ownMatchingBuild,
+          cards: [...ownMatchingBuild.cards, ...build.cards, ...tableCardsToInclude, handCard],
+        };
+        return nextTurn({
+          ...prev,
+          player1Hand: prev.player1Hand.filter((c) => c.id !== prev.selectedHandCardId),
+          tableCards: prev.tableCards.filter((c) => !prev.selectedTableCardIds.includes(c.id)),
+          builds: prev.builds
+            .filter((b) => b.id !== build.id)
+            .map((b) => (b.id === ownMatchingBuild.id ? mergedBuild : b)),
+          lastMoveBanner: `You stepped up ${build.targetValue} into your Build ${newValue}`,
+        });
+      }
+
       const updatedBuild: Build = {
         ...build,
         targetValue: newValue,
@@ -1523,6 +1797,7 @@ export default function App() {
         player1Hand: prev.player1Hand.filter((c) => c.id !== prev.selectedHandCardId),
         tableCards: prev.tableCards.filter((c) => !prev.selectedTableCardIds.includes(c.id)),
         builds: prev.builds.map((b) => (b.id === prev.selectedBuildId ? updatedBuild : b)),
+        lastMoveBanner: `You stepped up build to ${newValue}`,
       });
     });
   };
@@ -1536,24 +1811,22 @@ export default function App() {
       ? gameState.player2Captured[gameState.player2Captured.length - 1]
       : null;
 
+  const p1OwnsActiveBuild = gameState.builds.some((b) => b.owner === 'player1');
+
   const canAutoPairBuild = Boolean(
     selectedHandCard &&
-      (gameState.player1Hand.some((c) => {
+      gameState.player1Hand.some((c) => {
         if (c.id === selectedHandCard.id || c.value <= selectedHandCard.value) return false;
+        const ownBuildOfTarget = gameState.builds.some(
+          (b) => b.owner === 'player1' && b.targetValue === c.value
+        );
+        if (!ownBuildOfTarget && p1OwnsActiveBuild) return false;
         const needed = c.value - selectedHandCard.value;
         return (
           gameState.tableCards.some((tc) => tc.value === needed) ||
           topOpponentCard?.value === needed
         );
-      }) ||
-        gameState.builds.some((b) => {
-          if (b.owner !== 'player1' || b.targetValue <= selectedHandCard.value) return false;
-          const needed = b.targetValue - selectedHandCard.value;
-          return (
-            gameState.tableCards.some((tc) => tc.value === needed) ||
-            topOpponentCard?.value === needed
-          );
-        }))
+      })
   );
 
   const visibleP1Hand =
@@ -1565,846 +1838,1128 @@ export default function App() {
       ? gameState.player2Hand.slice(0, dealtPerPlayer)
       : gameState.player2Hand;
 
+  const topP1Card =
+    gameState.player1Captured.length > 0
+      ? gameState.player1Captured[gameState.player1Captured.length - 1]
+      : null;
+
   const isRound2 = gameState.stock.length === 0;
+  const cardTransitionDuration =
+    appSettings.powerMode === 'battery_saver'
+      ? 0.08
+      : appSettings.framerate === '30'
+      ? 0.24
+      : 0.18;
 
   return (
-    <div className="h-[100dvh] w-full bg-slate-950 text-slate-200 flex flex-col items-center font-sans selection:bg-emerald-500/30 overflow-hidden relative">
-      {/* Non-blocking Toast Feedback */}
-      <AnimatePresence>
-        {toastMessage && (
-          <motion.div
-            initial={{ opacity: 0, y: -16 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -16 }}
-            className="fixed top-3 left-1/2 -translate-x-1/2 z-[250] max-w-sm w-[90%] bg-slate-900/95 border border-amber-500/50 text-amber-200 text-xs font-bold px-4 py-2.5 rounded-xl shadow-2xl text-center backdrop-blur-md"
-          >
-            {toastMessage}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Startup Screen */}
-      <AnimatePresence>
-        {startupPhase !== 'done' && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[200] bg-slate-950 flex flex-col items-center justify-center p-4"
-          >
-            {startupPhase === 'typing-studio' && (
-              <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase text-center">
-                {typedStudio.join('')}
-              </h1>
-            )}
-            {startupPhase === 'typing-game' && (
-              <div className="text-center">
-                <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase">
-                  Ramafalo Studios
-                </h1>
-                <h2 className="text-2xl font-bold text-slate-400 mt-4">{typedGame.join('')}</h2>
-              </div>
-            )}
-            {startupPhase === 'show-card' && (
-              <div className="text-center">
-                <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase">
-                  Ramafalo Studios
-                </h1>
-                <h2 className="text-2xl font-bold text-slate-400 mt-4">Top Dice</h2>
-                <div className="mt-8 flex justify-center">
-                  <Card card={{ id: '10-Diamonds', suit: 'Diamonds', rank: '10', value: 10 }} />
-                </div>
-              </div>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      <AnimatePresence mode="wait">
-        {/* START PAGE */}
-        {gameState.phase === 'start_page' && (
-          <motion.div
-            key="start_page"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="h-[100dvh] flex flex-col items-center justify-between w-full max-w-md p-5 sm:p-6 bg-slate-950 overflow-hidden"
-          >
-            <div className="text-center mt-2">
-              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">
-                V1.0 Aurora
-              </span>
-              <h1 className="text-3xl font-black text-white italic tracking-tighter mt-1">
-                TOP DICE
-              </h1>
-            </div>
-
-            <div className="relative w-full aspect-[2/3] max-w-[165px] sm:max-w-[195px] bg-white rounded-2xl shadow-2xl flex flex-col items-center justify-between p-4 border-2 border-gray-200 select-none">
-              <div className="self-start text-red-600 font-black text-2xl leading-none">10</div>
-              <div className="flex flex-col items-center">
-                <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
-                  Top Dice
-                </span>
-                <div className="text-6xl text-red-600 leading-none my-1">♦</div>
-                <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
-                  Top Dice
-                </span>
-              </div>
-              <div className="self-end text-red-600 font-black text-2xl leading-none rotate-180">
-                10
-              </div>
-            </div>
-
-            <div className="w-full space-y-2.5 mb-2">
-              <button
-                onClick={() => setGameState((prev) => ({ ...prev, phase: 'mode_selection' }))}
-                className="w-full py-3.5 bg-emerald-500 text-slate-950 font-black rounded-2xl uppercase tracking-widest hover:bg-emerald-400 transition-all shadow-lg shadow-emerald-500/20"
-              >
-                Start Game
-              </button>
-              <div className="grid grid-cols-2 gap-2.5">
-                <button
-                  onClick={() => setGameState((prev) => ({ ...prev, phase: 'how_to_play' }))}
-                  className="py-3 bg-slate-800 text-white font-bold rounded-2xl uppercase tracking-wider text-xs hover:bg-slate-700 transition-all flex items-center justify-center gap-1.5"
-                >
-                  <BookOpen size={15} />
-                  How to Play
-                </button>
-                <button
-                  onClick={() => setGameState((prev) => ({ ...prev, phase: 'scoreboard' }))}
-                  className="py-3 bg-slate-900 border border-slate-800 text-emerald-400 font-bold rounded-2xl uppercase tracking-wider text-xs hover:bg-slate-800 transition-all flex items-center justify-center gap-1.5"
-                >
-                  <BarChart3 size={15} />
-                  Scoreboard
-                </button>
-              </div>
-            </div>
-          </motion.div>
-        )}
-
-        {/* HOW TO PLAY */}
-        {gameState.phase === 'how_to_play' && (
-          <HowToPlay
-            key="how_to_play"
-            onBack={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
-          />
-        )}
-
-        {/* SCOREBOARD */}
-        {gameState.phase === 'scoreboard' && (
-          <ScoreboardView
-            key="scoreboard"
-            db={scoreboardDB}
-            onBack={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
-            onClearStats={async () => {
-              const cleared = await clearScoreboardStatsOnly(scoreboardDB);
-              setScoreboardDB(cleared);
-              showToast('Device scoreboard cleared.');
-            }}
-          />
-        )}
-
-        {/* MODE & DIFFICULTY SELECTION */}
-        {gameState.phase === 'mode_selection' && (
-          <motion.div
-            key="modes"
-            initial={{ opacity: 0, x: 40 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: -40 }}
-            className="h-[100dvh] flex flex-col justify-between w-full max-w-md p-4 sm:p-6 overflow-hidden"
-          >
-            {/* Header with Back */}
-            <div>
-              <div className="flex items-center justify-between mb-3">
-                <button
-                  onClick={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
-                  className="flex items-center gap-1.5 text-slate-400 hover:text-white text-xs font-bold uppercase tracking-widest py-1.5 px-2.5 rounded-lg bg-slate-900 border border-slate-800"
-                >
-                  <ArrowLeft size={14} />
-                  Back
-                </button>
-                <span className="text-[10px] font-mono text-slate-500 uppercase">V1.0 Aurora</span>
-              </div>
-              <h2 className="text-3xl font-black text-white italic tracking-tighter">
-                CHOOSE MODE
-              </h2>
-              <p className="text-slate-500 font-bold uppercase tracking-widest text-[10px]">
-                Select difficulty & start match
-              </p>
-            </div>
-
-            {/* Difficulty Picker */}
-            <div className="my-2">
-              <div className="flex items-center justify-between mb-1.5">
-                <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
-                  AI Difficulty
-                </span>
-                {selectedDifficulty === 'legendary' && (
-                  <span className="text-[10px] font-bold text-rose-400 flex items-center gap-1">
-                    <Brain size={12} /> {scoreboardDB.legendaryCache.patternsLearned} patterns learned
-                  </span>
-                )}
-              </div>
-              <div className="grid grid-cols-5 gap-1.5">
-                {DIFFICULTIES.map((diff) => {
-                  const info = DIFFICULTY_INFO[diff];
-                  const active = selectedDifficulty === diff;
-                  return (
-                    <button
-                      key={diff}
-                      onClick={() => {
-                        playCardTap();
-                        setSelectedDifficulty(diff);
-                      }}
-                      className={`py-2 px-1 rounded-xl border text-center transition-all ${
-                        active
-                          ? `${info.colorClass} font-black scale-[1.03] shadow-lg`
-                          : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
-                      }`}
-                    >
-                      <div className="text-[10px] font-black uppercase tracking-tight leading-tight">
-                        {info.label}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-              <div className="mt-1.5 bg-slate-900/70 border border-slate-800 rounded-xl px-3 py-2 flex items-center justify-between">
-                <span className="text-[11px] text-slate-300 font-medium">
-                  {DIFFICULTY_INFO[selectedDifficulty].desc}
-                </span>
-                <span className="text-[10px] font-mono text-slate-400">
-                  W:{scoreboardDB.byDifficulty[selectedDifficulty].wins} L:
-                  {scoreboardDB.byDifficulty[selectedDifficulty].losses}
-                </span>
-              </div>
-            </div>
-
-            {/* Mode Cards */}
-            <div className="space-y-2.5 my-auto">
-              <button
-                onClick={() => initGame('player1', selectedDifficulty, false)}
-                className="group w-full p-4 sm:p-5 bg-slate-900 border border-slate-800 rounded-3xl flex items-center justify-between hover:border-emerald-500/50 hover:bg-slate-800/50 transition-all text-left"
-              >
-                <div className="flex items-center gap-4">
-                  <div className="w-12 h-12 bg-emerald-500/10 rounded-2xl flex items-center justify-center text-emerald-500 group-hover:bg-emerald-500 group-hover:text-slate-950 transition-all">
-                    <Gamepad2 size={24} />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-black text-white italic tracking-tight">
-                      2 PLAYER
-                    </h3>
-                    <p className="text-slate-400 font-bold uppercase tracking-widest text-[10px]">
-                      {DIFFICULTY_INFO[selectedDifficulty].label} • 10 Card Classic
-                    </p>
-                  </div>
-                </div>
-                <ChevronRight className="text-slate-700 group-hover:text-emerald-500 transition-colors" />
-              </button>
-
-              <div className="w-full p-4 bg-slate-900/30 border border-slate-800/50 rounded-3xl flex items-center justify-between opacity-40 grayscale cursor-not-allowed">
-                <div className="flex items-center gap-4">
-                  <div className="w-12 h-12 bg-slate-800 rounded-2xl flex items-center justify-center text-slate-600">
-                    <Users size={24} />
-                  </div>
-                  <div>
-                    <h3 className="text-lg font-black text-slate-500 italic tracking-tight">
-                      MULTIPLAYER
-                    </h3>
-                    <p className="text-slate-500 font-bold uppercase tracking-widest text-[10px]">
-                      Coming Soon
-                    </p>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            {/* Bottom Home Button */}
-            <button
-              onClick={goToHome}
-              className="w-full py-3 bg-slate-900 border border-slate-800 rounded-2xl text-slate-300 font-bold uppercase tracking-widest text-xs hover:text-white hover:border-slate-700 transition-colors flex items-center justify-center gap-2"
+    <MotionConfig reducedMotion={appSettings.powerMode === 'battery_saver' ? 'always' : 'user'}>
+      <div
+        className={`h-[100dvh] w-full flex flex-col items-center font-sans selection:bg-emerald-500/30 overflow-hidden relative ${
+          isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-200'
+        }`}
+      >
+        {/* Non-blocking Toast Feedback */}
+        <AnimatePresence>
+          {toastMessage && (
+            <motion.div
+              initial={{ opacity: 0, y: -16 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -16 }}
+              className="fixed top-3 left-1/2 -translate-x-1/2 z-[250] max-w-sm w-[90%] bg-slate-900/95 border border-amber-500/50 text-amber-200 text-xs font-bold px-4 py-2.5 rounded-xl shadow-2xl text-center backdrop-blur-md"
             >
-              <Home size={14} />
-              Home
-            </button>
-          </motion.div>
-        )}
+              {toastMessage}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
-        {/* PLAYING SCREEN */}
-        {gameState.phase === 'playing' && (
-          <motion.div
-            key="game"
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            className="h-[100dvh] w-full max-w-md flex flex-col justify-between px-3 py-2 sm:p-4 overflow-hidden"
-          >
-            {/* Header */}
-            <header className="w-full flex justify-between items-center py-1 shrink-0">
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={handleBackNavigation}
-                  className="p-2 bg-slate-900 rounded-xl hover:bg-slate-800 border border-slate-800 text-slate-300"
-                  title="Back"
-                >
-                  <ArrowLeft size={16} />
-                </button>
-                <div className="flex flex-col">
-                  <div className="flex items-center gap-1.5">
-                    <h1 className="text-lg sm:text-xl font-black text-white italic tracking-tighter leading-none">
-                      TOP DICE
-                    </h1>
-                    <span className="text-[9px] font-black uppercase px-1.5 py-0.5 rounded bg-slate-800 text-emerald-400">
-                      {DIFFICULTY_INFO[gameState.difficulty].label}
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-2 mt-0.5">
-                    <span className="text-[9px] text-slate-500 font-mono">V1.0 Aurora</span>
-                    <button
-                      onClick={goToHome}
-                      className="text-[9px] font-bold text-emerald-500 uppercase tracking-widest hover:text-emerald-400 flex items-center gap-0.5"
-                    >
-                      <Home size={10} />
-                      Home
-                    </button>
+        {/* First-Run & 14-Day Expiry Permissions Modal */}
+        <AnimatePresence>
+          {startupPhase === 'done' && !permissions.granted && (
+            <PermissionsModal
+              onGrant={handleGrantPermissions}
+              expiredAfter14Days={permissions.lastPlayedAt !== null}
+            />
+          )}
+        </AnimatePresence>
+
+        {/* Startup Screen + Aurora Borealis Transition to Home Page */}
+        <AnimatePresence>
+          {startupPhase !== 'done' && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0, transition: { duration: 0.55, ease: 'easeOut' } }}
+              className={`fixed inset-0 z-[200] flex flex-col items-center justify-center p-4 overflow-hidden ${
+                startupPhase === 'aurora' ? 'bg-slate-950/60 backdrop-blur-sm' : 'bg-slate-950'
+              }`}
+            >
+              {startupPhase === 'typing-studio' && (
+                <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase text-center">
+                  {typedStudio.join('')}
+                </h1>
+              )}
+              {startupPhase === 'typing-game' && (
+                <div className="text-center">
+                  <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase">
+                    Ramafalo Studios
+                  </h1>
+                  <h2 className="text-2xl font-bold text-slate-400 mt-4">{typedGame.join('')}</h2>
+                </div>
+              )}
+              {startupPhase === 'show-card' && (
+                <div className="text-center">
+                  <h1 className="text-3xl sm:text-4xl font-black text-white italic tracking-tighter uppercase">
+                    Ramafalo Studios
+                  </h1>
+                  <h2 className="text-2xl font-bold text-slate-400 mt-4">Top Dice</h2>
+                  <div className="mt-8 flex justify-center">
+                    <Card card={{ id: '10-Diamonds', suit: 'Diamonds', rank: '10', value: 10 }} />
                   </div>
                 </div>
+              )}
+              {startupPhase === 'aurora' && (
+                <div className="absolute inset-0 pointer-events-none overflow-hidden">
+                  <motion.div
+                    initial={{ opacity: 0, x: '-35%', y: '-15%', scale: 0.9 }}
+                    animate={{ opacity: [0, 0.95, 0], x: '25%', y: '10%', scale: 1.25 }}
+                    transition={{ duration: 1.25, ease: 'easeInOut' }}
+                    className="absolute -inset-24 bg-gradient-to-tr from-emerald-500/50 via-cyan-400/45 to-violet-500/55 blur-3xl"
+                  />
+                  <motion.div
+                    initial={{ opacity: 0, x: '35%', y: '20%', scale: 0.95 }}
+                    animate={{ opacity: [0, 0.85, 0], x: '-25%', y: '-15%', scale: 1.2 }}
+                    transition={{ duration: 1.25, ease: 'easeInOut' }}
+                    className="absolute -inset-24 bg-gradient-to-bl from-teal-400/45 via-fuchsia-500/35 to-emerald-400/50 blur-3xl"
+                  />
+                </div>
+              )}
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        <AnimatePresence mode="wait">
+          {/* START PAGE */}
+          {gameState.phase === 'start_page' && (
+            <motion.div
+              key="start_page"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className={`h-[100dvh] flex flex-col items-center justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 overflow-hidden ${
+                isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-100'
+              }`}
+            >
+              <div className="text-center mt-1 sm:mt-2">
+                <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">
+                  V1.0.0 Aurora
+                </span>
+                <h1
+                  className={`text-2xl sm:text-3xl font-black italic tracking-tighter mt-1 ${
+                    isLight ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  TOP DICE
+                </h1>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <button
-                  onClick={toggleAudio}
-                  className="p-2 bg-slate-900 rounded-full hover:bg-slate-800 border border-slate-800 transition-colors text-slate-300"
-                  title={audioOn ? 'Mute sound & voice' : 'Unmute sound & voice'}
-                >
-                  {audioOn ? <Volume2 size={16} /> : <VolumeX size={16} />}
-                </button>
-                <button
-                  onClick={() => initGame('player1', gameState.difficulty, false)}
-                  className="p-2 bg-slate-900 rounded-full hover:bg-slate-800 border border-slate-800 transition-colors"
-                  title="Restart Match"
-                >
-                  <RefreshCw size={16} />
-                </button>
-              </div>
-            </header>
-
-            {/* Opponent (Player 2) */}
-            <section className="flex flex-col items-center shrink-0">
-              <div className="flex items-center gap-3 text-slate-500 mb-1">
-                <div className="flex items-center gap-1.5">
-                  <Cpu size={13} />
-                  <span className="text-[10px] font-bold uppercase tracking-widest">
-                    Opponent ({DIFFICULTY_INFO[gameState.difficulty].label})
+              <div className="relative w-full aspect-[2/3] max-w-[140px] sm:max-w-[180px] md:max-w-[205px] bg-white rounded-2xl shadow-2xl flex flex-col items-center justify-between p-3 sm:p-4 border-2 border-gray-200 select-none">
+                <div className="self-start text-red-600 font-black text-2xl leading-none">10</div>
+                <div className="flex flex-col items-center">
+                  <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
+                    Top Dice
+                  </span>
+                  <div className="text-6xl text-red-600 leading-none my-1">♦</div>
+                  <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
+                    Top Dice
                   </span>
                 </div>
-                {gameState.player2Captured.length > 0 && (
-                  <div className="flex items-center gap-1.5 bg-slate-800/70 px-2 py-0.5 rounded-lg border border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-400">Top:</span>
-                    <span className="text-[11px] font-black text-white">
-                      {gameState.player2Captured[gameState.player2Captured.length - 1].rank}
-                      {gameState.player2Captured[gameState.player2Captured.length - 1].suit ===
-                      'Diamonds'
-                        ? '♦'
-                        : gameState.player2Captured[gameState.player2Captured.length - 1].suit ===
-                          'Hearts'
-                        ? '♥'
-                        : gameState.player2Captured[gameState.player2Captured.length - 1].suit ===
-                          'Spades'
-                        ? '♠'
-                        : '♣'}
-                    </span>
-                    <span className="text-[9px] text-slate-400">
-                      ({gameState.player2Captured.length} •{' '}
-                      {calculateScore(gameState.player2Captured)}p)
-                    </span>
-                  </div>
-                )}
-              </div>
-              <div className="flex -space-x-10 overflow-visible h-20 sm:h-24 items-center">
-                {visibleP2Hand.map((card, idx) => (
-                  <motion.div
-                    key={card.id}
-                    initial={{ y: -24, opacity: 0, scale: 0.7 }}
-                    animate={{ y: 0, opacity: 1, scale: 1 }}
-                    transition={{ duration: 0.16, delay: dealPhase === 'dealing' ? 0 : idx * 0.02 }}
-                  >
-                    <Card card={card} hidden size="sm" />
-                  </motion.div>
-                ))}
-              </div>
-            </section>
-
-            {/* Center Area (Table, Builds, & Shuffle/Deal Overlay) */}
-            <section className="flex-1 min-h-0 bg-slate-900/35 rounded-3xl border border-slate-800/60 p-2.5 sm:p-3.5 flex flex-col justify-between gap-2 relative overflow-hidden my-1">
-              {/* Shuffle & Deal Overlay */}
-              <AnimatePresence>
-                {(dealPhase === 'shuffling' || dealPhase === 'dealing') && (
-                  <motion.div
-                    initial={{ opacity: 0 }}
-                    animate={{ opacity: 1 }}
-                    exit={{ opacity: 0 }}
-                    className="absolute inset-0 z-30 bg-slate-950/75 backdrop-blur-xs flex flex-col items-center justify-center gap-3"
-                  >
-                    <div className="relative h-24 w-24 flex items-center justify-center">
-                      {[0, 1, 2].map((layer) => (
-                        <motion.div
-                          key={layer}
-                          animate={
-                            dealPhase === 'shuffling'
-                              ? {
-                                  x: layer % 2 === 0 ? [-18, 18, -18] : [18, -18, 18],
-                                  rotate: layer % 2 === 0 ? [-8, 8, -8] : [8, -8, 8],
-                                }
-                              : { x: 0, rotate: layer * 2 - 2 }
-                          }
-                          transition={{
-                            repeat: dealPhase === 'shuffling' ? Infinity : 0,
-                            duration: 0.35,
-                          }}
-                          className="absolute"
-                        >
-                          <Card
-                            card={{ id: `deck-${layer}`, suit: 'Spades', rank: 'A', value: 1 }}
-                            hidden
-                            size="sm"
-                          />
-                        </motion.div>
-                      ))}
-                    </div>
-                    <span className="text-xs font-black uppercase tracking-widest text-emerald-400">
-                      {dealPhase === 'shuffling'
-                        ? 'Shuffling Deck...'
-                        : `Dealing Cards (${dealtPerPlayer}/10)...`}
-                    </span>
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
-              {/* Builds Area (Preserves exact packed order: e.g. 7, 4, 3, 5, 2, 4, 3) */}
-              {gameState.builds.length > 0 && (
-                <div className="flex flex-wrap gap-2 justify-center max-h-24 overflow-y-auto py-1">
-                  {gameState.builds.map((build) => (
-                    <motion.div
-                      key={build.id}
-                      layout
-                      onClick={() => toggleBuild(build.id)}
-                      className={`relative px-2 py-1.5 rounded-xl border-2 cursor-pointer transition-all ${
-                        gameState.selectedBuildId === build.id
-                          ? 'border-yellow-400 bg-yellow-400/10'
-                          : 'border-slate-700 bg-slate-800/60'
-                      }`}
-                    >
-                      <div className="absolute -top-2 -right-2 bg-emerald-500 text-slate-950 text-[10px] font-black px-1.5 py-0.5 rounded-full z-20 shadow-lg">
-                        {build.targetValue}
-                      </div>
-                      <div className="flex -space-x-6 sm:-space-x-7">
-                        {build.cards.map((card, i) => (
-                          <Card key={`${card.id}-${i}`} card={card} size="xs" />
-                        ))}
-                      </div>
-                    </motion.div>
-                  ))}
+                <div className="self-end text-red-600 font-black text-2xl leading-none rotate-180">
+                  10
                 </div>
-              )}
-
-              {/* Table Cards Area */}
-              <div className="flex-1 flex flex-wrap content-center justify-center gap-1.5 sm:gap-2 overflow-y-auto">
-                {gameState.tableCards.length === 0 && gameState.builds.length === 0 && (
-                  <div className="flex flex-col items-center text-slate-700 opacity-50">
-                    <Layers size={36} strokeWidth={1} />
-                    <span className="text-[10px] uppercase tracking-widest mt-1">
-                      Table Empty
-                    </span>
-                  </div>
-                )}
-                <AnimatePresence>
-                  {gameState.tableCards.map((card) => (
-                    <motion.div
-                      key={card.id}
-                      layout
-                      initial={{ scale: 0, opacity: 0 }}
-                      animate={{ scale: 1, opacity: 1 }}
-                      exit={{ scale: 0, opacity: 0 }}
-                    >
-                      <Card
-                        card={card}
-                        selected={gameState.selectedTableCardIds.includes(card.id)}
-                        onClick={() => toggleTableCard(card.id)}
-                        size="sm"
-                      />
-                    </motion.div>
-                  ))}
-                </AnimatePresence>
               </div>
 
-              {/* Action Controls */}
-              {gameState.turn === 'player1' && dealPhase === 'ready' && (
-                <div className="grid grid-cols-4 gap-1.5 pt-2 border-t border-slate-800/60 shrink-0">
+              <div className="w-full space-y-2 mb-1">
+                {savedMidGame && (
                   <button
-                    onClick={handleBuild}
-                    disabled={
-                      !gameState.selectedHandCardId ||
-                      (gameState.selectedTableCardIds.length === 0 &&
-                        !gameState.selectedBuildId &&
-                        !canAutoPairBuild)
-                    }
-                    className="flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:hover:bg-slate-800 transition-all border border-slate-700"
+                    onClick={resumeSavedGame}
+                    className={`w-full py-3 rounded-2xl font-black uppercase tracking-widest text-xs border flex items-center justify-center gap-2 transition-all ${
+                      isLight
+                        ? 'bg-amber-500/15 border-amber-500 text-amber-800 hover:bg-amber-500/25'
+                        : 'bg-amber-500/15 border-amber-400/60 text-amber-300 hover:bg-amber-500/25'
+                    }`}
                   >
-                    <Plus size={16} className="text-emerald-400" />
-                    <span className="text-[9px] font-bold uppercase tracking-tighter">
-                      Build / Top
-                    </span>
+                    <Play size={15} />
+                    Resume Match ({DIFFICULTY_INFO[savedMidGame.gameState.difficulty].label})
                   </button>
+                )}
 
+                <button
+                  onClick={() => setGameState((prev) => ({ ...prev, phase: 'mode_selection' }))}
+                  className="w-full py-3.5 bg-emerald-500 text-slate-950 font-black rounded-2xl uppercase tracking-widest hover:bg-emerald-400 transition-all shadow-lg shadow-emerald-500/20"
+                >
+                  Start Game
+                </button>
+                <div className="grid grid-cols-3 gap-2">
                   <button
-                    onClick={handleTake}
-                    disabled={
-                      !gameState.selectedHandCardId ||
-                      (gameState.selectedTableCardIds.length === 0 && !gameState.selectedBuildId)
-                    }
-                    className="flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:hover:bg-slate-800 transition-all border border-slate-700"
+                    onClick={() => setGameState((prev) => ({ ...prev, phase: 'how_to_play' }))}
+                    className={`py-2.5 font-bold rounded-2xl uppercase tracking-wider text-[10px] transition-all flex items-center justify-center gap-1 border ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50'
+                        : 'bg-slate-800 border-slate-700 text-white hover:bg-slate-700'
+                    }`}
                   >
-                    <Grab size={16} className="text-blue-400" />
-                    <span className="text-[9px] font-bold uppercase tracking-tighter">Take</span>
+                    <BookOpen size={13} />
+                    Rules
                   </button>
-
                   <button
-                    onClick={handleIncreaseBuild}
-                    disabled={!gameState.selectedHandCardId || !gameState.selectedBuildId}
-                    className="flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:hover:bg-slate-800 transition-all border border-slate-700"
+                    onClick={() => setGameState((prev) => ({ ...prev, phase: 'scoreboard' }))}
+                    className={`py-2.5 border font-bold rounded-2xl uppercase tracking-wider text-[10px] transition-all flex items-center justify-center gap-1 ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-emerald-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-emerald-400 hover:bg-slate-800'
+                    }`}
                   >
-                    <Plus size={16} className="text-yellow-400" />
-                    <span className="text-[9px] font-bold uppercase tracking-tighter">Step Up</span>
+                    <BarChart3 size={13} />
+                    Scores
                   </button>
-
                   <button
-                    onClick={handleThrow}
-                    disabled={
-                      !gameState.selectedHandCardId ||
-                      gameState.builds.some(
-                        (b) => b.targetValue === selectedHandCard?.value
-                      )
-                    }
-                    className="flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-30 disabled:hover:bg-slate-800 transition-all border border-slate-700"
+                    onClick={() => setGameState((prev) => ({ ...prev, phase: 'settings' }))}
+                    className={`py-2.5 border font-bold rounded-2xl uppercase tracking-wider text-[10px] transition-all flex items-center justify-center gap-1 ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-slate-200 hover:bg-slate-800'
+                    }`}
                   >
-                    <ArrowDown size={16} className="text-slate-400" />
-                    <span className="text-[9px] font-bold uppercase tracking-tighter">Throw</span>
+                    <Settings size={13} />
+                    Settings
                   </button>
                 </div>
-              )}
-            </section>
+              </div>
+            </motion.div>
+          )}
 
-            {/* Player (Player 1) */}
-            <section className="flex flex-col items-center shrink-0">
-              <div className="flex items-center gap-3 text-emerald-400 mb-0.5">
-                <div className="flex items-center gap-1.5">
-                  <User size={13} />
-                  <span className="text-[10px] font-bold uppercase tracking-widest">Your Hand</span>
-                  {isRound2 && (
-                    <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-0.5">
-                      <Sparkles size={9} /> Freedom Rd
+          {/* HOW TO PLAY */}
+          {gameState.phase === 'how_to_play' && (
+            <HowToPlay
+              key="how_to_play"
+              isLight={isLight}
+              onBack={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
+            />
+          )}
+
+          {/* SCOREBOARD */}
+          {gameState.phase === 'scoreboard' && (
+            <ScoreboardView
+              key="scoreboard"
+              db={scoreboardDB}
+              isLight={isLight}
+              onBack={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
+              onClearStats={async () => {
+                const cleared = await clearScoreboardStatsOnly(scoreboardDB);
+                setScoreboardDB(cleared);
+                showToast('Device scoreboard cleared.');
+              }}
+            />
+          )}
+
+          {/* SETTINGS */}
+          {gameState.phase === 'settings' && (
+            <SettingsView
+              key="settings"
+              settings={appSettings}
+              permissions={permissions}
+              isLight={isLight}
+              onUpdate={(next) => setAppSettings(next)}
+              onResetPermissions={handleResetPermissions}
+              onBack={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
+            />
+          )}
+
+          {/* MODE & DIFFICULTY SELECTION */}
+          {gameState.phase === 'mode_selection' && (
+            <motion.div
+              key="modes"
+              initial={{ opacity: 0, x: 40 }}
+              animate={{ opacity: 1, x: 0 }}
+              exit={{ opacity: 0, x: -40 }}
+              className="h-[100dvh] flex flex-col justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 overflow-hidden"
+            >
+              {/* Header with Back */}
+              <div>
+                <div className="flex items-center justify-between mb-3">
+                  <button
+                    onClick={() => setGameState((prev) => ({ ...prev, phase: 'start_page' }))}
+                    className={`flex items-center gap-1.5 text-xs font-bold uppercase tracking-widest py-1.5 px-2.5 rounded-lg border ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <ArrowLeft size={14} />
+                    Back
+                  </button>
+                  <span className="text-[10px] font-mono text-slate-500 uppercase">
+                    V1.0.0 Aurora
+                  </span>
+                </div>
+                <h2
+                  className={`text-3xl font-black italic tracking-tighter ${
+                    isLight ? 'text-slate-900' : 'text-white'
+                  }`}
+                >
+                  CHOOSE MODE
+                </h2>
+                <p className="text-slate-500 font-bold uppercase tracking-widest text-[10px]">
+                  Select difficulty & start match
+                </p>
+              </div>
+
+              {/* Difficulty Picker */}
+              <div className="my-2">
+                <div className="flex items-center justify-between mb-1.5">
+                  <span className="text-[10px] font-black uppercase tracking-widest text-slate-400">
+                    AI Difficulty
+                  </span>
+                  {selectedDifficulty === 'legendary' && (
+                    <span className="text-[10px] font-bold text-rose-500 flex items-center gap-1">
+                      <Brain size={12} /> {scoreboardDB.legendaryCache.patternsLearned} patterns learned
                     </span>
                   )}
                 </div>
-                {gameState.player1Captured.length > 0 && (
-                  <div className="flex items-center gap-1.5 bg-slate-800/70 px-2 py-0.5 rounded-lg border border-slate-700">
-                    <span className="text-[9px] font-bold text-slate-400">Top:</span>
-                    <span className="text-[11px] font-black text-white">
-                      {gameState.player1Captured[gameState.player1Captured.length - 1].rank}
-                      {gameState.player1Captured[gameState.player1Captured.length - 1].suit ===
-                      'Diamonds'
-                        ? '♦'
-                        : gameState.player1Captured[gameState.player1Captured.length - 1].suit ===
-                          'Hearts'
-                        ? '♥'
-                        : gameState.player1Captured[gameState.player1Captured.length - 1].suit ===
-                          'Spades'
-                        ? '♠'
-                        : '♣'}
-                    </span>
-                    <span className="text-[9px] text-emerald-300">
-                      ({gameState.player1Captured.length} •{' '}
-                      {calculateScore(gameState.player1Captured)}p)
-                    </span>
-                  </div>
-                )}
+                <div className="grid grid-cols-5 gap-1.5">
+                  {DIFFICULTIES.map((diff) => {
+                    const info = DIFFICULTY_INFO[diff];
+                    const active = selectedDifficulty === diff;
+                    return (
+                      <button
+                        key={diff}
+                        onClick={() => {
+                          playCardTap();
+                          setSelectedDifficulty(diff);
+                        }}
+                        className={`py-2 px-1 rounded-xl border text-center transition-all ${
+                          active
+                            ? `${info.colorClass} font-black scale-[1.03] shadow-lg`
+                            : isLight
+                            ? 'bg-white border-slate-300 text-slate-600'
+                            : 'bg-slate-900 border-slate-800 text-slate-400 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-[10px] font-black uppercase tracking-tight leading-tight">
+                          {info.label}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div
+                  className={`mt-1.5 border rounded-xl px-3 py-2 flex items-center justify-between ${
+                    isLight ? 'bg-white border-slate-200' : 'bg-slate-900/70 border-slate-800'
+                  }`}
+                >
+                  <span
+                    className={`text-[11px] font-medium ${
+                      isLight ? 'text-slate-700' : 'text-slate-300'
+                    }`}
+                  >
+                    {DIFFICULTY_INFO[selectedDifficulty].desc}
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    W:{scoreboardDB.byDifficulty[selectedDifficulty].wins} L:
+                    {scoreboardDB.byDifficulty[selectedDifficulty].losses}
+                  </span>
+                </div>
               </div>
 
-              <div className="flex justify-center items-end h-24 sm:h-28 w-full px-2 relative">
-                <AnimatePresence>
-                  {visibleP1Hand.map((card, idx) => {
-                    const total = visibleP1Hand.length;
-                    const mid = (total - 1) / 2;
-                    const offset = idx - mid;
-                    const rotation = offset * 4.5;
-                    const xTranslate = offset * 24;
-                    const yTranslate = Math.abs(offset) * 3;
-                    const isHidden = dealPhase === 'shuffling' || dealPhase === 'dealing';
+              {/* Mode Cards */}
+              <div className="space-y-2.5 my-auto">
+                <button
+                  onClick={() => initGame('player1', selectedDifficulty, false)}
+                  className={`group w-full p-4 sm:p-5 border rounded-3xl flex items-center justify-between hover:border-emerald-500/50 transition-all text-left ${
+                    isLight
+                      ? 'bg-white border-slate-200 hover:bg-emerald-50/40'
+                      : 'bg-slate-900 border-slate-800 hover:bg-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center gap-4">
+                    <div className="w-12 h-12 bg-emerald-500/10 rounded-2xl flex items-center justify-center text-emerald-500 group-hover:bg-emerald-500 group-hover:text-slate-950 transition-all">
+                      <Gamepad2 size={24} />
+                    </div>
+                    <div>
+                      <h3
+                        className={`text-lg font-black italic tracking-tight ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}
+                      >
+                        2 PLAYER
+                      </h3>
+                      <p className="text-slate-400 font-bold uppercase tracking-widest text-[10px]">
+                        {DIFFICULTY_INFO[selectedDifficulty].label} • 10 Card Classic
+                      </p>
+                    </div>
+                  </div>
+                  <ChevronRight className="text-slate-500 group-hover:text-emerald-500 transition-colors" />
+                </button>
 
-                    return (
+                <div
+                  className={`w-full p-4 border rounded-3xl flex items-center justify-between opacity-40 grayscale cursor-not-allowed ${
+                    isLight ? 'bg-slate-200 border-slate-300' : 'bg-slate-900/30 border-slate-800/50'
+                  }`}
+                >
+                  <div className="flex items-center gap-4">
+                    <div className="w-12 h-12 bg-slate-800 rounded-2xl flex items-center justify-center text-slate-600">
+                      <Users size={24} />
+                    </div>
+                    <div>
+                      <h3 className="text-lg font-black text-slate-500 italic tracking-tight">
+                        MULTIPLAYER
+                      </h3>
+                      <p className="text-slate-500 font-bold uppercase tracking-widest text-[10px]">
+                        Coming Soon
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Bottom Home Button */}
+              <button
+                onClick={goToHome}
+                className={`w-full py-3 border rounded-2xl font-bold uppercase tracking-widest text-xs transition-colors flex items-center justify-center gap-2 ${
+                  isLight
+                    ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                    : 'bg-slate-900 border-slate-800 text-slate-300 hover:text-white hover:border-slate-700'
+                }`}
+              >
+                <Home size={14} />
+                Home
+              </button>
+            </motion.div>
+          )}
+
+          {/* PLAYING SCREEN */}
+          {gameState.phase === 'playing' && (
+            <motion.div
+              key="game"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              className="h-[100dvh] w-full max-w-md sm:max-w-lg md:max-w-2xl flex flex-col justify-between px-2.5 py-1.5 sm:p-4 overflow-hidden"
+            >
+              {/* Header */}
+              <header className="w-full flex justify-between items-center py-1 shrink-0">
+                <div className="flex items-center gap-2">
+                  <button
+                    onClick={() => requestLeaveMatch('back')}
+                    className={`p-2 rounded-xl border ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    }`}
+                    title="Quit to Mode Selection"
+                  >
+                    <ArrowLeft size={16} />
+                  </button>
+                  <div className="flex flex-col">
+                    <div className="flex items-center gap-1.5">
+                      <h1
+                        className={`text-lg sm:text-xl font-black italic tracking-tighter leading-none ${
+                          isLight ? 'text-slate-900' : 'text-white'
+                        }`}
+                      >
+                        TOP DICE
+                      </h1>
+                      <span
+                        className={`text-[9px] font-black uppercase px-1.5 py-0.5 rounded ${
+                          isLight
+                            ? 'bg-emerald-500/15 text-emerald-700'
+                            : 'bg-slate-800 text-emerald-400'
+                        }`}
+                      >
+                        {DIFFICULTY_INFO[gameState.difficulty].label}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-2 mt-0.5">
+                      <span className="text-[9px] text-slate-500 font-mono">V1.0.0 Aurora</span>
+                      <button
+                        onClick={() => requestLeaveMatch('home')}
+                        className="text-[9px] font-bold text-emerald-500 uppercase tracking-widest hover:text-emerald-400 flex items-center gap-0.5"
+                      >
+                        <Home size={10} />
+                        Home
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    onClick={toggleAudio}
+                    className={`p-2 rounded-full border transition-colors ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    }`}
+                    title={audioOn ? 'Mute sound & voice' : 'Unmute sound & voice'}
+                  >
+                    {audioOn ? <Volume2 size={16} /> : <VolumeX size={16} />}
+                  </button>
+                  <button
+                    onClick={() => requestLeaveMatch('restart')}
+                    className={`p-2 rounded-full border transition-colors ${
+                      isLight
+                        ? 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+                        : 'bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800'
+                    }`}
+                    title="Restart Match"
+                  >
+                    <RefreshCw size={16} />
+                  </button>
+                </div>
+              </header>
+
+              {/* Opponent (Player 2) */}
+              <section className="flex flex-col items-center shrink-0">
+                <div className="flex items-center gap-2.5 text-slate-500 mb-1">
+                  <div className="flex items-center gap-1.5">
+                    <Cpu size={13} />
+                    <span className="text-[10px] font-bold uppercase tracking-widest">
+                      Opponent ({DIFFICULTY_INFO[gameState.difficulty].label})
+                    </span>
+                  </div>
+                  {topOpponentCard && (
+                    <div
+                      className={`flex items-center gap-1.5 px-2 py-0.5 rounded-xl border ${
+                        isLight
+                          ? 'bg-white border-slate-300 text-slate-800'
+                          : 'bg-slate-800/80 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <span className="text-[9px] font-bold uppercase text-slate-400">Stack:</span>
+                      <div className="scale-75 -my-2 -mx-1">
+                        <Card card={topOpponentCard} size="xs" />
+                      </div>
+                      <span className="text-[9px] font-mono text-slate-400">
+                        {gameState.player2Captured.length} •{' '}
+                        {calculateScore(gameState.player2Captured)}p
+                      </span>
+                    </div>
+                  )}
+                </div>
+                <div
+                  className={`flex ${
+                    isNarrowWidth ? '-space-x-6' : '-space-x-9 sm:-space-x-8'
+                  } overflow-visible ${isCompactHeight ? 'h-16' : 'h-20 sm:h-24'} items-center`}
+                >
+                  {visibleP2Hand.map((card, idx) => (
+                    <motion.div
+                      key={card.id}
+                      initial={{ y: -24, opacity: 0, scale: 0.7 }}
+                      animate={{ y: 0, opacity: 1, scale: 1 }}
+                      transition={{
+                        duration: cardTransitionDuration,
+                        delay:
+                          dealPhase === 'dealing' || appSettings.powerMode === 'battery_saver'
+                            ? 0
+                            : idx * 0.02,
+                      }}
+                    >
+                      <Card card={card} hidden size={oppCardSize} />
+                    </motion.div>
+                  ))}
+                </div>
+              </section>
+
+              {/* Center Area (Last Move Banner, Table, Builds, & Shuffle/Deal Overlay) */}
+              <section
+                className={`flex-1 min-h-0 rounded-3xl border p-2.5 sm:p-3.5 flex flex-col justify-between gap-1.5 relative overflow-hidden my-1 ${
+                  isLight
+                    ? 'bg-white/90 border-slate-300 shadow-inner'
+                    : 'bg-slate-900/35 border-slate-800/60'
+                }`}
+              >
+                {/* Last Move Action Banner */}
+                {dealPhase === 'ready' && gameState.lastMoveBanner && (
+                  <div className="w-full flex justify-center shrink-0">
+                    <div
+                      className={`px-3 py-1 rounded-full text-[10px] font-bold tracking-wide truncate max-w-full border ${
+                        isLight
+                          ? 'bg-slate-100 border-slate-300 text-slate-700'
+                          : 'bg-slate-950/75 border-slate-800 text-emerald-300'
+                      }`}
+                    >
+                      {gameState.lastMoveBanner}
+                    </div>
+                  </div>
+                )}
+
+                {/* Shuffle & Deal Overlay */}
+                <AnimatePresence>
+                  {(dealPhase === 'shuffling' || dealPhase === 'dealing') && (
+                    <motion.div
+                      initial={{ opacity: 0 }}
+                      animate={{ opacity: 1 }}
+                      exit={{ opacity: 0 }}
+                      className="absolute inset-0 z-30 bg-slate-950/75 backdrop-blur-xs flex flex-col items-center justify-center gap-3"
+                    >
+                      <div className="relative h-24 w-24 flex items-center justify-center">
+                        {[0, 1, 2].map((layer) => (
+                          <motion.div
+                            key={layer}
+                            animate={
+                              dealPhase === 'shuffling'
+                                ? {
+                                    x: layer % 2 === 0 ? [-18, 18, -18] : [18, -18, 18],
+                                    rotate: layer % 2 === 0 ? [-8, 8, -8] : [8, -8, 8],
+                                  }
+                                : { x: 0, rotate: layer * 2 - 2 }
+                            }
+                            transition={{
+                              repeat: dealPhase === 'shuffling' ? Infinity : 0,
+                              duration: 0.35,
+                            }}
+                            className="absolute"
+                          >
+                            <Card
+                              card={{ id: `deck-${layer}`, suit: 'Spades', rank: 'A', value: 1 }}
+                              hidden
+                              size="sm"
+                            />
+                          </motion.div>
+                        ))}
+                      </div>
+                      <span className="text-xs font-black uppercase tracking-widest text-emerald-400">
+                        {dealPhase === 'shuffling'
+                          ? 'Shuffling Deck...'
+                          : `Dealing Cards (${dealtPerPlayer}/10)...`}
+                      </span>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+
+                {/* Builds Area (Preserves exact packed order: e.g. 7, 4, 3, 5, 2, 4, 3, stolen on top) */}
+                {gameState.builds.length > 0 && (
+                  <div className="flex flex-wrap gap-2 justify-center max-h-24 overflow-y-auto py-1">
+                    {gameState.builds.map((build) => (
+                      <motion.div
+                        key={build.id}
+                        layout={appSettings.powerMode !== 'battery_saver'}
+                        onClick={() => toggleBuild(build.id)}
+                        className={`relative px-2 py-1.5 rounded-xl border-2 cursor-pointer transition-all ${
+                          gameState.selectedBuildId === build.id
+                            ? 'border-yellow-400 bg-yellow-400/10'
+                            : isLight
+                            ? 'border-slate-300 bg-slate-100'
+                            : 'border-slate-700 bg-slate-800/60'
+                        }`}
+                      >
+                        <div className="absolute -top-2 -right-2 bg-emerald-500 text-slate-950 text-[10px] font-black px-1.5 py-0.5 rounded-full z-20 shadow-lg">
+                          {build.targetValue}
+                        </div>
+                        <div className="flex -space-x-6 sm:-space-x-7">
+                          {build.cards.map((card, i) => (
+                            <Card key={`${card.id}-${i}`} card={card} size="xs" />
+                          ))}
+                        </div>
+                      </motion.div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Table Cards Area */}
+                <div className="flex-1 flex flex-wrap content-center justify-center gap-1.5 sm:gap-2 overflow-y-auto">
+                  {gameState.tableCards.length === 0 && gameState.builds.length === 0 && (
+                    <div className="flex flex-col items-center text-slate-500 opacity-50">
+                      <Layers size={36} strokeWidth={1} />
+                      <span className="text-[10px] uppercase tracking-widest mt-1">
+                        Table Empty
+                      </span>
+                    </div>
+                  )}
+                  <AnimatePresence>
+                    {gameState.tableCards.map((card) => (
                       <motion.div
                         key={card.id}
-                        layout
-                        initial={{ y: -90, opacity: 0, scale: 0.6 }}
-                        animate={{
-                          y: yTranslate,
-                          x: xTranslate,
-                          rotate: rotation,
-                          opacity: 1,
-                          scale: 1,
-                          zIndex: idx,
-                        }}
-                        whileHover={
-                          dealPhase === 'ready'
-                            ? { y: -14, scale: 1.08, zIndex: 100 }
-                            : undefined
-                        }
-                        transition={{ duration: 0.22 }}
-                        className="absolute cursor-pointer"
-                        style={{ transformOrigin: 'bottom center' }}
+                        layout={appSettings.powerMode !== 'battery_saver'}
+                        initial={{ scale: 0, opacity: 0 }}
+                        animate={{ scale: 1, opacity: 1 }}
+                        exit={{ scale: 0, opacity: 0 }}
+                        transition={{ duration: cardTransitionDuration }}
                       >
                         <Card
                           card={card}
-                          hidden={isHidden}
-                          selected={gameState.selectedHandCardId === card.id}
-                          onClick={() => toggleHandCard(card.id)}
-                          size="sm"
+                          selected={gameState.selectedTableCardIds.includes(card.id)}
+                          onClick={() => toggleTableCard(card.id)}
+                          size={adaptiveCardSize}
                         />
                       </motion.div>
-                    );
-                  })}
-                </AnimatePresence>
-              </div>
-            </section>
+                    ))}
+                  </AnimatePresence>
+                </div>
 
-            {/* Footer */}
-            <footer className="w-full mt-1 px-3 py-2 bg-slate-900/80 rounded-2xl border border-slate-800 backdrop-blur-md shrink-0">
-              <div className="flex justify-between items-center">
-                <div className="flex items-center gap-2">
+                {/* Action Controls */}
+                {gameState.turn === 'player1' && dealPhase === 'ready' && (
                   <div
-                    className={`w-2 h-2 rounded-full ${
-                      gameState.turn === 'player1' ? 'bg-emerald-500 animate-pulse' : 'bg-slate-600'
+                    className={`grid grid-cols-4 gap-1.5 pt-2 border-t shrink-0 ${
+                      isLight ? 'border-slate-200' : 'border-slate-800/60'
                     }`}
-                  />
-                  <div>
-                    <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
-                      Turn
-                    </div>
-                    <div
-                      className={`text-[11px] font-black ${
-                        gameState.turn === 'player1' ? 'text-emerald-400' : 'text-slate-400'
+                  >
+                    <button
+                      onClick={handleBuild}
+                      disabled={
+                        !gameState.selectedHandCardId ||
+                        (gameState.selectedTableCardIds.length === 0 &&
+                          !gameState.selectedBuildId &&
+                          !canAutoPairBuild)
+                      }
+                      className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl disabled:opacity-30 transition-all border ${
+                        isLight
+                          ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
+                          : 'bg-slate-800 hover:bg-slate-700 disabled:hover:bg-slate-800 border-slate-700'
                       }`}
                     >
-                      {dealPhase !== 'ready'
-                        ? 'DEALING'
-                        : gameState.turn === 'player1'
-                        ? 'YOU'
-                        : 'OPPONENT'}
-                    </div>
-                  </div>
-                </div>
+                      <Plus size={16} className="text-emerald-500" />
+                      <span className="text-[9px] font-bold uppercase tracking-tighter">
+                        Build / Top
+                      </span>
+                    </button>
 
-                <div className="flex gap-3 sm:gap-4">
-                  <div className="text-center">
-                    <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
-                      Standings
-                    </div>
-                    <div className="text-[11px] font-black text-emerald-400">
-                      P1: {gameState.p1GamesWon} <span className="text-slate-600">|</span> P2:{' '}
-                      {gameState.p2GamesWon}
-                    </div>
-                  </div>
-                  <div className="text-center">
-                    <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
-                      Total Pts
-                    </div>
-                    <div className="text-[11px] font-black text-emerald-400">
-                      {gameState.p1TotalScore} <span className="text-slate-600">-</span>{' '}
-                      {gameState.p2TotalScore}
-                    </div>
-                  </div>
-                  <div className="text-center">
-                    <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
-                      Stock
-                    </div>
-                    <div className="text-[11px] font-black text-slate-300">
-                      {gameState.stock.length}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </footer>
-          </motion.div>
-        )}
-      </AnimatePresence>
+                    <button
+                      onClick={handleTake}
+                      disabled={
+                        !gameState.selectedHandCardId ||
+                        (gameState.selectedTableCardIds.length === 0 && !gameState.selectedBuildId)
+                      }
+                      className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl disabled:opacity-30 transition-all border ${
+                        isLight
+                          ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
+                          : 'bg-slate-800 hover:bg-slate-700 disabled:hover:bg-slate-800 border-slate-700'
+                      }`}
+                    >
+                      <Grab size={16} className="text-blue-500" />
+                      <span className="text-[9px] font-bold uppercase tracking-tighter">Take</span>
+                    </button>
 
-      {/* Build Choice Modal (including Floor vs Opponent Stack choice) */}
-      <AnimatePresence>
-        {buildChoice && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-sm"
-          >
-            <motion.div
-              initial={{ scale: 0.9, y: 20 }}
-              animate={{ scale: 1, y: 0 }}
-              className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-2xl"
-            >
-              <h3 className="text-xl font-black text-white italic tracking-tighter mb-1">
-                CHOOSE BUILD OPTION
-              </h3>
-              <p className="text-slate-400 text-xs mb-4">
-                Multiple build sources or targets are available. Choose which move to play:
-              </p>
+                    <button
+                      onClick={handleIncreaseBuild}
+                      disabled={!gameState.selectedHandCardId || !gameState.selectedBuildId}
+                      className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl disabled:opacity-30 transition-all border ${
+                        isLight
+                          ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
+                          : 'bg-slate-800 hover:bg-slate-700 disabled:hover:bg-slate-800 border-slate-700'
+                      }`}
+                    >
+                      <Plus size={16} className="text-yellow-500" />
+                      <span className="text-[9px] font-bold uppercase tracking-tighter">
+                        Step Up
+                      </span>
+                    </button>
 
-              <div className="space-y-2.5 max-h-[55vh] overflow-y-auto">
-                {buildChoice.options.map((option, idx) => (
-                  <button
-                    key={idx}
-                    onClick={() => handleSelectBuildOption(option)}
-                    className="w-full p-3.5 bg-slate-800 hover:bg-emerald-500 hover:text-slate-950 rounded-2xl flex items-center justify-between transition-all group text-left"
-                  >
-                    <div className="flex flex-col items-start pr-2">
-                      <span className="text-xs font-black">{option.label}</span>
-                      <span className="text-[10px] opacity-70 group-hover:opacity-100">
-                        {option.sublabel}
+                    <button
+                      onClick={handleThrow}
+                      disabled={
+                        !gameState.selectedHandCardId ||
+                        gameState.builds.some(
+                          (b) => b.targetValue === selectedHandCard?.value
+                        )
+                      }
+                      className={`flex flex-col items-center justify-center gap-0.5 py-1.5 px-1 rounded-xl disabled:opacity-30 transition-all border ${
+                        isLight
+                          ? 'bg-slate-100 hover:bg-slate-200 border-slate-300 text-slate-900'
+                          : 'bg-slate-800 hover:bg-slate-700 disabled:hover:bg-slate-800 border-slate-700'
+                      }`}
+                    >
+                      <ArrowDown size={16} className="text-slate-400" />
+                      <span className="text-[9px] font-bold uppercase tracking-tighter">
+                        Throw
+                      </span>
+                    </button>
+                  </div>
+                )}
+              </section>
+
+              {/* Player (Player 1) */}
+              <section className="flex flex-col items-center shrink-0">
+                <div className="flex items-center gap-2.5 text-emerald-500 mb-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <User size={13} />
+                    <span className="text-[10px] font-bold uppercase tracking-widest">
+                      Your Hand
+                    </span>
+                    {isRound2 && (
+                      <span className="text-[8px] font-black uppercase px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-500 border border-emerald-500/30 flex items-center gap-0.5">
+                        <Sparkles size={9} /> Freedom Rd
+                      </span>
+                    )}
+                  </div>
+                  {topP1Card && (
+                    <div
+                      className={`flex items-center gap-1.5 px-2 py-0.5 rounded-xl border ${
+                        isLight
+                          ? 'bg-white border-slate-300 text-slate-800'
+                          : 'bg-slate-800/80 border-slate-700 text-slate-200'
+                      }`}
+                    >
+                      <span className="text-[9px] font-bold uppercase text-slate-400">Stack:</span>
+                      <div className="scale-75 -my-2 -mx-1">
+                        <Card card={topP1Card} size="xs" />
+                      </div>
+                      <span className="text-[9px] font-mono text-emerald-500">
+                        {gameState.player1Captured.length} •{' '}
+                        {calculateScore(gameState.player1Captured)}p
                       </span>
                     </div>
-                    <div className="flex flex-col items-end shrink-0">
-                      <span className="text-[9px] font-bold uppercase opacity-60 group-hover:opacity-100">
-                        Build
-                      </span>
-                      <span className="text-xl font-black italic">{option.targetValue}</span>
-                    </div>
-                  </button>
-                ))}
-              </div>
-
-              <button
-                onClick={() => setBuildChoice(null)}
-                className="w-full mt-4 py-2.5 text-slate-500 font-bold uppercase tracking-widest text-[10px] hover:text-white transition-colors"
-              >
-                Cancel
-              </button>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Game Over Screen */}
-      <AnimatePresence>
-        {gameState.phase === 'ended' && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[200] bg-slate-950/95 backdrop-blur-xl flex flex-col items-center justify-center p-4"
-          >
-            <motion.div
-              initial={{ scale: 0.9, y: 20 }}
-              animate={{ scale: 1, y: 0 }}
-              className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl"
-            >
-              <Trophy size={40} className="mx-auto text-yellow-500 mb-3" />
-              <h2 className="text-3xl font-black text-center mb-1 text-emerald-400 italic tracking-tighter uppercase">
-                {calculateScore(gameState.player1Captured) >
-                calculateScore(gameState.player2Captured)
-                  ? 'YOU WON!'
-                  : calculateScore(gameState.player2Captured) >
-                    calculateScore(gameState.player1Captured)
-                  ? 'OPPONENT WON!'
-                  : 'DRAW GAME!'}
-              </h2>
-              <p className="text-slate-500 text-center mb-5 uppercase tracking-widest text-[10px] font-bold">
-                {DIFFICULTY_INFO[gameState.difficulty].label} • Game Results (11 Points Total)
-              </p>
-
-              <div className="grid grid-cols-2 gap-3 mb-4">
-                <div className="bg-slate-950/50 p-3.5 rounded-2xl border border-slate-800 text-center">
-                  <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">
-                    Your Score
-                  </div>
-                  <div className="text-3xl font-black text-emerald-400">
-                    {calculateScore(gameState.player1Captured)}
-                  </div>
-                  <div className="text-[10px] text-slate-500 mt-1 uppercase font-bold">
-                    {gameState.player1Captured.length} Cards
-                  </div>
+                  )}
                 </div>
-                <div className="bg-slate-950/50 p-3.5 rounded-2xl border border-slate-800 text-center">
-                  <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">
-                    Opponent
-                  </div>
-                  <div className="text-3xl font-black text-slate-300">
-                    {calculateScore(gameState.player2Captured)}
-                  </div>
-                  <div className="text-[10px] text-slate-500 mt-1 uppercase font-bold">
-                    {gameState.player2Captured.length} Cards
-                  </div>
-                </div>
-              </div>
 
-              <div className="bg-slate-950/50 p-4 rounded-2xl border border-slate-800 mb-5">
-                <div className="flex justify-between items-center text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 border-b border-slate-800 pb-1.5">
-                  <span>Overall Match Leader</span>
-                  <span className="text-amber-400">
-                    {gameState.p1TotalScore > gameState.p2TotalScore
-                      ? 'YOU LEAD'
-                      : gameState.p2TotalScore > gameState.p1TotalScore
-                      ? 'OPPONENT LEADS'
-                      : 'TIED'}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center mb-1.5">
-                  <span className="text-xs font-bold text-slate-400 uppercase">Player 1 (You)</span>
-                  <span className="text-xl font-black text-emerald-400">
-                    {gameState.p1TotalScore}
-                  </span>
-                </div>
-                <div className="flex justify-between items-center">
-                  <span className="text-xs font-bold text-slate-400 uppercase">
-                    Player 2 (Opponent)
-                  </span>
-                  <span className="text-xl font-black text-slate-300">
-                    {gameState.p2TotalScore}
-                  </span>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2.5">
-                <button
-                  onClick={() => {
-                    const starter = gameState.lastWinner === 'player1' ? 'player2' : 'player1';
-                    initGame(starter, gameState.difficulty, true);
-                  }}
-                  className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-2xl transition-all shadow-lg shadow-emerald-500/20 uppercase tracking-widest text-sm"
+                <div
+                  className={`flex justify-center items-end ${
+                    isCompactHeight ? 'h-20' : 'h-24 sm:h-28 md:h-32'
+                  } w-full px-2 relative`}
                 >
-                  NEXT GAME
-                </button>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    onClick={() => setGameState((prev) => ({ ...prev, phase: 'scoreboard' }))}
-                    className="py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl uppercase tracking-wider text-xs"
-                  >
-                    Scoreboard
-                  </button>
-                  <button
-                    onClick={goToHome}
-                    className="py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl uppercase tracking-wider text-xs"
-                  >
-                    Home
-                  </button>
+                  <AnimatePresence>
+                    {visibleP1Hand.map((card, idx) => {
+                      const total = visibleP1Hand.length;
+                      const mid = (total - 1) / 2;
+                      const offset = idx - mid;
+                      const usableWidth =
+                        Math.min(viewport.width, 620) - (isNarrowWidth ? 76 : 104);
+                      const dynamicStep =
+                        total > 1
+                          ? Math.min(34, Math.max(15, Math.floor(usableWidth / (total - 1))))
+                          : 0;
+                      const rotation = offset * (isNarrowWidth ? 3.2 : 4.2);
+                      const xTranslate = offset * dynamicStep;
+                      const yTranslate = Math.abs(offset) * (isCompactHeight ? 2 : 3);
+                      const isHidden = dealPhase === 'shuffling' || dealPhase === 'dealing';
+
+                      return (
+                        <motion.div
+                          key={card.id}
+                          layout={appSettings.powerMode !== 'battery_saver'}
+                          initial={{ y: -90, opacity: 0, scale: 0.6 }}
+                          animate={{
+                            y: yTranslate,
+                            x: xTranslate,
+                            rotate: rotation,
+                            opacity: 1,
+                            scale: 1,
+                            zIndex: idx,
+                          }}
+                          whileHover={
+                            dealPhase === 'ready' && appSettings.powerMode !== 'battery_saver'
+                              ? { y: -14, scale: 1.08, zIndex: 100 }
+                              : undefined
+                          }
+                          transition={{ duration: cardTransitionDuration }}
+                          className="absolute cursor-pointer"
+                          style={{ transformOrigin: 'bottom center' }}
+                        >
+                          <Card
+                            card={card}
+                            hidden={isHidden}
+                            selected={gameState.selectedHandCardId === card.id}
+                            onClick={() => toggleHandCard(card.id)}
+                            size={adaptiveCardSize}
+                          />
+                        </motion.div>
+                      );
+                    })}
+                  </AnimatePresence>
                 </div>
-                <div className="text-center text-[10px] text-slate-500 uppercase tracking-widest font-bold">
-                  {gameState.lastWinner === 'player1' ? 'Opponent' : 'You'} will start the next game
+              </section>
+
+              {/* Footer */}
+              <footer
+                className={`w-full mt-1 px-3 py-2 rounded-2xl border backdrop-blur-md shrink-0 ${
+                  isLight
+                    ? 'bg-white/95 border-slate-300 text-slate-900'
+                    : 'bg-slate-900/80 border-slate-800 text-slate-100'
+                }`}
+              >
+                <div className="flex justify-between items-center">
+                  <div className="flex items-center gap-2">
+                    <div
+                      className={`w-2 h-2 rounded-full ${
+                        gameState.turn === 'player1'
+                          ? `bg-emerald-500 ${
+                              appSettings.powerMode !== 'battery_saver' ? 'animate-pulse' : ''
+                            }`
+                          : 'bg-slate-500'
+                      }`}
+                    />
+                    <div>
+                      <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
+                        Turn
+                      </div>
+                      <div
+                        className={`text-[11px] font-black ${
+                          gameState.turn === 'player1' ? 'text-emerald-500' : 'text-slate-400'
+                        }`}
+                      >
+                        {dealPhase !== 'ready'
+                          ? 'DEALING'
+                          : gameState.turn === 'player1'
+                          ? 'YOU'
+                          : 'OPPONENT'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-3 sm:gap-4">
+                    <div className="text-center">
+                      <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
+                        Standings
+                      </div>
+                      <div className="text-[11px] font-black text-emerald-500">
+                        P1: {gameState.p1GamesWon} <span className="text-slate-500">|</span> P2:{' '}
+                        {gameState.p2GamesWon}
+                      </div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
+                        Total Pts
+                      </div>
+                      <div className="text-[11px] font-black text-emerald-500">
+                        {gameState.p1TotalScore} <span className="text-slate-500">-</span>{' '}
+                        {gameState.p2TotalScore}
+                      </div>
+                    </div>
+                    <div className="text-center">
+                      <div className="text-[8px] uppercase tracking-widest text-slate-500 font-bold">
+                        Stock
+                      </div>
+                      <div
+                        className={`text-[11px] font-black ${
+                          isLight ? 'text-slate-700' : 'text-slate-300'
+                        }`}
+                      >
+                        {gameState.stock.length}
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              </footer>
             </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
-    </div>
+          )}
+        </AnimatePresence>
+
+        {/* Quit / Restart Forfeit Confirmation Modal */}
+        <AnimatePresence>
+          {pendingLeaveAction && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[220] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-sm"
+            >
+              <motion.div
+                initial={{ scale: 0.92, y: 16 }}
+                animate={{ scale: 1, y: 0 }}
+                className="w-full max-w-sm bg-slate-900 border border-rose-500/40 rounded-3xl p-5 shadow-2xl text-slate-100"
+              >
+                <div className="w-11 h-11 rounded-2xl bg-rose-500/15 text-rose-400 flex items-center justify-center mx-auto mb-3">
+                  <AlertTriangle size={22} />
+                </div>
+                <h3 className="text-lg font-black text-center uppercase italic tracking-tight">
+                  {pendingLeaveAction.type === 'restart' ? 'Restart Match?' : 'Quit Active Match?'}
+                </h3>
+                <p className="text-xs text-slate-300 text-center mt-1.5 mb-5">
+                  Quitting or restarting a match while playing counts as a{' '}
+                  <span className="text-rose-400 font-bold">loss</span> on your device scoreboard.
+                </p>
+
+                <div className="space-y-2">
+                  <button
+                    onClick={confirmLeaveMatch}
+                    className="w-full py-3 bg-rose-500 hover:bg-rose-400 text-white font-black rounded-2xl uppercase tracking-widest text-xs transition-colors"
+                  >
+                    {pendingLeaveAction.type === 'restart'
+                      ? 'Restart (Count as Loss)'
+                      : 'Quit Match (Count as Loss)'}
+                  </button>
+                  <button
+                    onClick={() => setPendingLeaveAction(null)}
+                    className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-2xl uppercase tracking-widest text-xs transition-colors"
+                  >
+                    Keep Playing
+                  </button>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Build Choice Modal (including Floor vs Opponent Stack choice) */}
+        <AnimatePresence>
+          {buildChoice && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[100] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-sm"
+            >
+              <motion.div
+                initial={{ scale: 0.9, y: 20 }}
+                animate={{ scale: 1, y: 0 }}
+                className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-5 shadow-2xl"
+              >
+                <h3 className="text-xl font-black text-white italic tracking-tighter mb-1">
+                  CHOOSE BUILD OPTION
+                </h3>
+                <p className="text-slate-400 text-xs mb-4">
+                  Multiple build sources or targets are available. Choose which move to play:
+                </p>
+
+                <div className="space-y-2.5 max-h-[55vh] overflow-y-auto">
+                  {buildChoice.options.map((option, idx) => (
+                    <button
+                      key={idx}
+                      onClick={() => handleSelectBuildOption(option)}
+                      className="w-full p-3.5 bg-slate-800 hover:bg-emerald-500 hover:text-slate-950 rounded-2xl flex items-center justify-between transition-all group text-left"
+                    >
+                      <div className="flex flex-col items-start pr-2">
+                        <span className="text-xs font-black">{option.label}</span>
+                        <span className="text-[10px] opacity-70 group-hover:opacity-100">
+                          {option.sublabel}
+                        </span>
+                      </div>
+                      <div className="flex flex-col items-end shrink-0">
+                        <span className="text-[9px] font-bold uppercase opacity-60 group-hover:opacity-100">
+                          Build
+                        </span>
+                        <span className="text-xl font-black italic">{option.targetValue}</span>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+
+                <button
+                  onClick={() => setBuildChoice(null)}
+                  className="w-full mt-4 py-2.5 text-slate-500 font-bold uppercase tracking-widest text-[10px] hover:text-white transition-colors"
+                >
+                  Cancel
+                </button>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+
+        {/* Game Over Screen */}
+        <AnimatePresence>
+          {gameState.phase === 'ended' && (
+            <motion.div
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              className="fixed inset-0 z-[200] bg-slate-950/95 backdrop-blur-xl flex flex-col items-center justify-center p-4"
+            >
+              <motion.div
+                initial={{ scale: 0.9, y: 20 }}
+                animate={{ scale: 1, y: 0 }}
+                className="w-full max-w-md bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl"
+              >
+                <Trophy size={40} className="mx-auto text-yellow-500 mb-3" />
+                <h2 className="text-3xl font-black text-center mb-1 text-emerald-400 italic tracking-tighter uppercase">
+                  {calculateScore(gameState.player1Captured) >
+                  calculateScore(gameState.player2Captured)
+                    ? 'YOU WON!'
+                    : calculateScore(gameState.player2Captured) >
+                      calculateScore(gameState.player1Captured)
+                    ? 'OPPONENT WON!'
+                    : 'DRAW GAME!'}
+                </h2>
+                <p className="text-slate-500 text-center mb-5 uppercase tracking-widest text-[10px] font-bold">
+                  {DIFFICULTY_INFO[gameState.difficulty].label} • Game Results (11 Points Total)
+                </p>
+
+                <div className="grid grid-cols-2 gap-3 mb-4">
+                  <div className="bg-slate-950/50 p-3.5 rounded-2xl border border-slate-800 text-center">
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">
+                      Your Score
+                    </div>
+                    <div className="text-3xl font-black text-emerald-400">
+                      {calculateScore(gameState.player1Captured)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-1 uppercase font-bold">
+                      {gameState.player1Captured.length} Cards
+                    </div>
+                  </div>
+                  <div className="bg-slate-950/50 p-3.5 rounded-2xl border border-slate-800 text-center">
+                    <div className="text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-1">
+                      Opponent
+                    </div>
+                    <div className="text-3xl font-black text-slate-300">
+                      {calculateScore(gameState.player2Captured)}
+                    </div>
+                    <div className="text-[10px] text-slate-500 mt-1 uppercase font-bold">
+                      {gameState.player2Captured.length} Cards
+                    </div>
+                  </div>
+                </div>
+
+                <div className="bg-slate-950/50 p-4 rounded-2xl border border-slate-800 mb-5">
+                  <div className="flex justify-between items-center text-[10px] font-bold text-slate-500 uppercase tracking-widest mb-2 border-b border-slate-800 pb-1.5">
+                    <span>Overall Match Leader</span>
+                    <span className="text-amber-400">
+                      {gameState.p1TotalScore > gameState.p2TotalScore
+                        ? 'YOU LEAD'
+                        : gameState.p2TotalScore > gameState.p1TotalScore
+                        ? 'OPPONENT LEADS'
+                        : 'TIED'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center mb-1.5">
+                    <span className="text-xs font-bold text-slate-400 uppercase">
+                      Player 1 (You)
+                    </span>
+                    <span className="text-xl font-black text-emerald-400">
+                      {gameState.p1TotalScore}
+                    </span>
+                  </div>
+                  <div className="flex justify-between items-center">
+                    <span className="text-xs font-bold text-slate-400 uppercase">
+                      Player 2 (Opponent)
+                    </span>
+                    <span className="text-xl font-black text-slate-300">
+                      {gameState.p2TotalScore}
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex flex-col gap-2.5">
+                  <button
+                    onClick={() => {
+                      const starter = gameState.lastWinner === 'player1' ? 'player2' : 'player1';
+                      initGame(starter, gameState.difficulty, true);
+                    }}
+                    className="w-full py-3.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-black rounded-2xl transition-all shadow-lg shadow-emerald-500/20 uppercase tracking-widest text-sm"
+                  >
+                    NEXT GAME
+                  </button>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <button
+                      onClick={() => setGameState((prev) => ({ ...prev, phase: 'scoreboard' }))}
+                      className="py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl uppercase tracking-wider text-xs"
+                    >
+                      Scoreboard
+                    </button>
+                    <button
+                      onClick={performGoToHome}
+                      className="py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold rounded-xl uppercase tracking-wider text-xs"
+                    >
+                      Home
+                    </button>
+                  </div>
+                  <div className="text-center text-[10px] text-slate-500 uppercase tracking-widest font-bold">
+                    {gameState.lastWinner === 'player1' ? 'Opponent' : 'You'} will start the next
+                    game
+                  </div>
+                </div>
+              </motion.div>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </div>
+    </MotionConfig>
   );
 }

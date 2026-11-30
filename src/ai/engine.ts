@@ -3,14 +3,16 @@ import { MoveObservation } from '../db/localDatabase';
 
 /**
  * Preserves exact card packing order for builds:
- * - Base card(s) matching `targetValue` sit first.
+ * - Floor base card(s) matching `targetValue` sit first.
  * - Each newly added combination/pair stays grouped contiguously (higher rank first within each pair/group),
  *   so e.g. floor 7 + (3+4) + (5+2) + (4+3) lays down as [7, 4, 3, 5, 2, 4, 3].
+ * - Stolen opponent cards go on top (at the end in arrival order), NEVER becoming the base.
  */
 export function packBuildCards(
   existingCards: Card[],
   newGroups: Card[][],
-  targetValue: number
+  targetValue: number,
+  trailingCards: Card[] = []
 ): Card[] {
   const baseSingles: Card[] = [];
   const otherGroups: Card[] = [];
@@ -26,12 +28,21 @@ export function packBuildCards(
   }
 
   if (existingCards.length === 0) {
-    return [...baseSingles, ...otherGroups];
+    return [...baseSingles, ...otherGroups, ...trailingCards];
   }
 
   // If adding to an existing build, keep all previously packed cards in exact order,
-  // and append new base singles / ordered pairs in sequence.
-  return [...existingCards, ...baseSingles, ...otherGroups];
+  // and append new cards/pairs + stolen trailing cards in arrival order on top.
+  return [...existingCards, ...baseSingles, ...otherGroups, ...trailingCards];
+}
+
+/**
+ * A build can ONLY be stepped up (e.g., 8 -> 9 or 10) if it was formed
+ * exclusively by combining/creating numbers (like 6+2 or 5+3) and does NOT
+ * already contain a single card matching its targetValue.
+ */
+export function canStepUpBuild(build: Build): boolean {
+  return !build.cards.some((c) => c.value === build.targetValue);
 }
 
 export function cardPointValue(card: Card): number {
@@ -263,6 +274,9 @@ export function chooseAiMove(
             player1Captured: opponentCaptured,
             builds: currentBuilds,
             lastCapturePlayer: 'player2',
+            lastMoveBanner: stoleFromOpp
+              ? `Opponent stole your ${handCard.rank} & took ${handValue} out`
+              : `Opponent took ${handValue} out`,
           }),
       });
     }
@@ -279,13 +293,19 @@ export function chooseAiMove(
       if (hasAnother) {
         const oppMatchesTarget = topP1 && topP1.value === handCard.value;
         const newGroups: Card[][] = [[handCard]];
+        const trailing: Card[] = [];
         let nextOpponent = [...p1Captured];
         if (oppMatchesTarget && topP1) {
-          newGroups.push([topP1]);
+          trailing.push(topP1);
           nextOpponent = nextOpponent.slice(0, -1);
         }
 
-        const packedCards = packBuildCards(ownMatchingBuild.cards, newGroups, handCard.value);
+        const packedCards = packBuildCards(
+          ownMatchingBuild.cards,
+          newGroups,
+          handCard.value,
+          trailing
+        );
         const pts = cardsPointTotal(packedCards);
         let score =
           difficulty === 'beginner'
@@ -335,6 +355,9 @@ export function chooseAiMove(
               player2Hand: state.player2Hand.filter((c) => c.id !== handCard.id),
               player1Captured: nextOpponent,
               builds: state.builds.map((b) => (b.id === ownMatchingBuild.id ? updatedBuild : b)),
+              lastMoveBanner: oppMatchesTarget
+                ? `Opponent stole your ${handCard.rank} into Build ${handCard.value}`
+                : `Opponent topped Build ${handCard.value}`,
             });
           },
         });
@@ -348,8 +371,9 @@ export function chooseAiMove(
 
       const existingBuild = builds.find((b) => b.targetValue === sum && b.owner === 'player2');
       const hasTargetInHand = hand.some((c) => c.id !== handCard.id && c.value === sum);
+      const canBuildHere = hasTargetInHand && (Boolean(existingBuild) || !aiHasBuild);
 
-      if (existingBuild || hasTargetInHand) {
+      if (canBuildHere) {
         // Also check for matching singles on table & opponent top card to auto-include cleanly
         let remTable = table.filter((c) => c.id !== tableCard.id);
         let remOpp = [...p1Captured];
@@ -385,20 +409,22 @@ export function chooseAiMove(
           }
         }
 
-        // Steal top opponent card if it matches `sum`
+        // Steal top opponent card if it matches `sum` — goes on TOP (trailing), never base!
+        const trailingStolen: Card[] = [];
         if (remOpp.length > 0 && remOpp[remOpp.length - 1].value === sum) {
           const stolen = remOpp.pop()!;
-          baseMatches.push([stolen]);
+          trailingStolen.push(stolen);
           stoleOpp = true;
         }
 
         const packedCards = packBuildCards(
           existingBuild ? existingBuild.cards : [],
           [...baseMatches, ...groups],
-          sum
+          sum,
+          trailingStolen
         );
 
-        const involved = [...baseMatches.flat(), ...groups.flat()];
+        const involved = [...baseMatches.flat(), ...groups.flat(), ...trailingStolen];
         const pts = cardsPointTotal(involved);
         const oppMightHoldTarget = knowledge.remainingByRank[sum] > 0;
 
@@ -454,6 +480,9 @@ export function chooseAiMove(
                 tableCards: remTable,
                 player1Captured: remOpp,
                 builds: state.builds.map((b) => (b.id === existingBuild.id ? updatedBuild : b)),
+                lastMoveBanner: stoleOpp
+                  ? `Opponent built ${sum} & stole your ${sum}`
+                  : `Opponent added to Build ${sum}`,
               });
             }
             const newBuild: Build = {
@@ -468,6 +497,9 @@ export function chooseAiMove(
               tableCards: remTable,
               player1Captured: remOpp,
               builds: [...state.builds, newBuild],
+              lastMoveBanner: stoleOpp
+                ? `Opponent built ${sum} & stole your ${sum}`
+                : `Opponent built ${sum}`,
             });
           },
         });
@@ -482,7 +514,7 @@ export function chooseAiMove(
 
         const existingBuild = builds.find((b) => b.targetValue === sum && b.owner === 'player2');
         const hasTargetInHand = hand.some((c) => c.id !== handCard.id && c.value === sum);
-        if (!existingBuild && !hasTargetInHand) continue;
+        if (!hasTargetInHand || (!existingBuild && aiHasBuild)) continue;
 
         const c1 = table[i];
         const c2 = table[j];
@@ -544,6 +576,7 @@ export function chooseAiMove(
               player2Hand: state.player2Hand.filter((c) => c.id !== handCard.id),
               tableCards: remTable,
               builds: [...state.builds, newBuild],
+              lastMoveBanner: `Opponent built ${sum}`,
             });
           },
         });
@@ -556,8 +589,13 @@ export function chooseAiMove(
       (handCard.rank === 'A' || (handCard.rank === '2' && handCard.suit === 'Spades'))
     ) {
       for (const b of builds) {
+        if (!canStepUpBuild(b)) continue;
         const newTarget = b.targetValue + handCard.value;
         if (newTarget > 10) continue;
+        const ownMatchingBuild = builds.find(
+          (x) => x.id !== b.id && x.owner === 'player2' && x.targetValue === newTarget
+        );
+        if (b.owner !== 'player2' && aiHasBuild && !ownMatchingBuild) continue;
         const hasTarget = hand.some((c) => c.id !== handCard.id && c.value === newTarget);
         if (!hasTarget) continue;
 
@@ -565,6 +603,7 @@ export function chooseAiMove(
         let score = 20 + cardsPointTotal(b.cards) * 10;
         if (!oppMightHoldTarget && knowledge.isRound2) score += 16;
         if (b.owner === 'player1') score += 10; // Hijack player 1's build!
+        if (ownMatchingBuild) score += 8; // Unify into existing AI build!
         if (difficulty === 'legendary') score *= w.stepUpPriority;
 
         const sig = buildMoveSignature({
@@ -590,6 +629,20 @@ export function chooseAiMove(
             wasRareBuildHold: knowledge.isRound2 && !oppMightHoldTarget,
           },
           apply: (state) => {
+            if (ownMatchingBuild) {
+              const mergedBuild: Build = {
+                ...ownMatchingBuild,
+                cards: [...ownMatchingBuild.cards, ...b.cards, handCard],
+              };
+              return nextTurnFn({
+                ...state,
+                player2Hand: state.player2Hand.filter((c) => c.id !== handCard.id),
+                builds: state.builds
+                  .filter((x) => x.id !== b.id)
+                  .map((x) => (x.id === ownMatchingBuild.id ? mergedBuild : x)),
+                lastMoveBanner: `Opponent stepped up ${b.targetValue} into Build ${newTarget}`,
+              });
+            }
             const updatedBuild: Build = {
               ...b,
               targetValue: newTarget,
@@ -600,6 +653,7 @@ export function chooseAiMove(
               ...state,
               player2Hand: state.player2Hand.filter((c) => c.id !== handCard.id),
               builds: state.builds.map((x) => (x.id === b.id ? updatedBuild : x)),
+              lastMoveBanner: `Opponent stepped up build to ${newTarget}`,
             });
           },
         });
@@ -690,6 +744,7 @@ export function chooseAiMove(
             ...state,
             player2Hand: state.player2Hand.filter((c) => c.id !== cardToThrow.id),
             tableCards: [...state.tableCards, cardToThrow],
+            lastMoveBanner: `Opponent threw ${cardToThrow.rank}`,
           }),
       });
     }

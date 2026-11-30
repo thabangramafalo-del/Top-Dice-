@@ -1,9 +1,12 @@
 import {
+  AppSettings,
   Difficulty,
   DifficultyStats,
   GameRecord,
+  GameState,
   LegendaryCache,
   LegendaryWeights,
+  PermissionRecord,
   ScoreboardDB,
 } from '../types';
 
@@ -12,6 +15,11 @@ const DB_VERSION = 1;
 const STORE_NAME = 'state';
 const RECORD_KEY = 'scoreboard_v1';
 const LS_FALLBACK_KEY = 'top_dice_scoreboard_v1';
+const SETTINGS_KEY = 'top_dice_settings_v1';
+const PERMISSIONS_KEY = 'top_dice_permissions_v1';
+const MIDGAME_SAVE_KEY = 'top_dice_midgame_v1';
+
+const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
 
 export const DIFFICULTIES: Difficulty[] = [
   'beginner',
@@ -20,6 +28,127 @@ export const DIFFICULTIES: Difficulty[] = [
   'hard',
   'legendary',
 ];
+
+export const defaultSettings = (): AppSettings => ({
+  vibrate: true,
+  sound: true,
+  music: false,
+  framerate: '60',
+  powerMode: 'normal',
+  keepScreenOn: true,
+  appearance: 'dark',
+});
+
+export function loadSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_KEY);
+    if (raw) {
+      return { ...defaultSettings(), ...JSON.parse(raw) };
+    }
+  } catch {
+    // ignore
+  }
+  return defaultSettings();
+}
+
+export function saveSettings(settings: AppSettings): void {
+  try {
+    localStorage.setItem(SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // ignore
+  }
+}
+
+export function loadPermissions(): PermissionRecord {
+  try {
+    const raw = localStorage.getItem(PERMISSIONS_KEY);
+    if (raw) {
+      const parsed: PermissionRecord = JSON.parse(raw);
+      // If game has not been played for 14+ days, expire & revoke permissions so it asks again
+      if (
+        parsed.granted &&
+        parsed.lastPlayedAt &&
+        Date.now() - parsed.lastPlayedAt >= FOURTEEN_DAYS_MS
+      ) {
+        const revoked: PermissionRecord = {
+          granted: false,
+          grantedAt: null,
+          lastPlayedAt: parsed.lastPlayedAt,
+        };
+        savePermissions(revoked);
+        return revoked;
+      }
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return { granted: false, grantedAt: null, lastPlayedAt: null };
+}
+
+export function savePermissions(record: PermissionRecord): void {
+  try {
+    localStorage.setItem(PERMISSIONS_KEY, JSON.stringify(record));
+  } catch {
+    // ignore
+  }
+}
+
+export function touchLastPlayed(): void {
+  const current = loadPermissions();
+  if (current.granted) {
+    savePermissions({ ...current, lastPlayedAt: Date.now() });
+  }
+}
+
+export interface SavedMidGame {
+  gameState: GameState;
+  observations: MoveObservation[];
+  savedAt: number;
+}
+
+export function loadSavedMidGame(): SavedMidGame | null {
+  try {
+    const raw = localStorage.getItem(MIDGAME_SAVE_KEY);
+    if (!raw) return null;
+    const parsed: SavedMidGame = JSON.parse(raw);
+    if (
+      parsed &&
+      parsed.gameState &&
+      parsed.gameState.phase === 'playing' &&
+      (parsed.gameState.player1Hand.length > 0 ||
+        parsed.gameState.player2Hand.length > 0 ||
+        parsed.gameState.stock.length > 0)
+    ) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export function saveMidGame(gameState: GameState, observations: MoveObservation[]): void {
+  if (gameState.phase !== 'playing') return;
+  try {
+    const payload: SavedMidGame = {
+      gameState,
+      observations,
+      savedAt: Date.now(),
+    };
+    localStorage.setItem(MIDGAME_SAVE_KEY, JSON.stringify(payload));
+  } catch {
+    // ignore
+  }
+}
+
+export function clearSavedMidGame(): void {
+  try {
+    localStorage.removeItem(MIDGAME_SAVE_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 const emptyStats = (): DifficultyStats => ({
   gamesPlayed: 0,
@@ -214,7 +343,6 @@ export async function recordGameResult(
     timestamp: Date.now(),
   };
 
-  // Cap stored match history at 500 games while maintaining normalized stats
   const updatedRecords = [...currentDB.records, fullRecord].slice(-500);
   const nextDB = normalizeDB({
     ...currentDB,
@@ -239,10 +367,6 @@ export interface MoveObservation {
 const clamp = (val: number, min: number, max: number) =>
   Math.max(min, Math.min(max, val));
 
-/**
- * Updates Legendary AI's on-device learning cache and heuristic weights
- * based on moves observed during the game (both AI and Player 1's stronger moves).
- */
 export async function updateLegendaryLearning(
   currentDB: ScoreboardDB,
   observations: MoveObservation[],
@@ -258,17 +382,16 @@ export async function updateLegendaryLearning(
 
   const aiWon = p2Score > p1Score;
   const p1Won = p1Score > p2Score;
-  const margin = p2Score - p1Score; // positive if AI won, negative if P1 outperformed AI
+  const margin = p2Score - p1Score;
 
   for (const obs of observations) {
-    // Score the move: reward high-point/card captures, stealing, and winning player tactics
     const outcomeBonus =
       obs.actor === 'player2'
         ? aiWon
           ? 1.5 + margin * 0.2
           : -0.6
         : p1Won
-        ? 1.8 + Math.abs(margin) * 0.25 // Imitate strong moves from a winning human player!
+        ? 1.8 + Math.abs(margin) * 0.25
         : 0.2;
 
     const moveReward =
@@ -289,9 +412,7 @@ export async function updateLegendaryLearning(
       };
     } else {
       const nextAttempts = existing.attempts + 1;
-      const blendedReward =
-        existing.avgReward * 0.75 + moveReward * 0.25;
-      // If a different action scored noticeably better than the cached best action, adopt it!
+      const blendedReward = existing.avgReward * 0.75 + moveReward * 0.25;
       const shouldReplaceAction = moveReward > existing.avgReward + 0.5;
       cache.moveCache[obs.signature] = {
         attempts: nextAttempts,
@@ -301,7 +422,6 @@ export async function updateLegendaryLearning(
       };
     }
 
-    // Adapt heuristic weights from winning player patterns or AI failures
     if (obs.actor === 'player1' && p1Won) {
       if (obs.stoleFromOpponent) {
         cache.weights.stealAggression = clamp(cache.weights.stealAggression + 0.06, 0.7, 2.5);
@@ -323,7 +443,6 @@ export async function updateLegendaryLearning(
     }
   }
 
-  // Keep moveCache bounded to 400 highest-confidence entries
   const entries = Object.entries(cache.moveCache);
   if (entries.length > 400) {
     entries.sort((a, b) => b[1].attempts - a[1].attempts || b[1].lastUpdated - a[1].lastUpdated);

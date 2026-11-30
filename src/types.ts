@@ -5,6 +5,26 @@ export type Difficulty = 'beginner' | 'easy' | 'normal' | 'hard' | 'legendary';
 
 export type DealPhase = 'idle' | 'shuffling' | 'dealing' | 'revealing' | 'ready';
 
+export type PowerMode = 'performance' | 'normal' | 'battery_saver';
+export type FramerateMode = '30' | '60' | 'auto';
+export type AppearanceMode = 'dark' | 'light' | 'system';
+
+export interface AppSettings {
+  vibrate: boolean;
+  sound: boolean;
+  music: boolean;
+  framerate: FramerateMode;
+  powerMode: PowerMode;
+  keepScreenOn: boolean;
+  appearance: AppearanceMode;
+}
+
+export interface PermissionRecord {
+  granted: boolean;
+  grantedAt: number | null;
+  lastPlayedAt: number | null;
+}
+
 export interface Card {
   id: string;
   suit: Suit;
@@ -24,6 +44,7 @@ export type GamePhase =
   | 'start_page'
   | 'how_to_play'
   | 'scoreboard'
+  | 'settings'
   | 'mode_selection'
   | 'playing'
   | 'ended';
@@ -49,6 +70,7 @@ export interface GameState {
   p1GamesWon: number;
   p2GamesWon: number;
   lastWinner: 'player1' | 'player2' | null;
+  lastMoveBanner?: string;
 }
 
 export interface GameRecord {
