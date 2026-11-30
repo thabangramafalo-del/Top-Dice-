@@ -64,7 +64,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       initial={{ opacity: 0, x: 30 }}
       animate={{ opacity: 1, x: 0 }}
       exit={{ opacity: 0, x: -30 }}
-      className={`h-[100dvh] w-full max-w-md sm:max-w-lg md:max-w-xl flex flex-col p-4 sm:p-6 overflow-hidden ${
+      className={`h-full w-full max-w-md sm:max-w-lg md:max-w-xl flex flex-col p-4 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))] overflow-hidden ${
         isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-100'
       }`}
     >

@@ -81,12 +81,21 @@ import {
   playCardTap,
   playDealTick,
   playShuffleTick,
+  resumeAudioFromBackground,
   setMusicEnabled,
   setSoundEnabled,
   setVibrateEnabled,
   setVoiceEnabled,
   stopSpeech,
+  suspendAudioForBackground,
 } from './utils/audio';
+import {
+  hideNativeSplash,
+  registerAppLifecycle,
+  syncDeviceOrientation,
+  syncSystemBars,
+  unlockToDeviceOrientation,
+} from './utils/capacitorNative';
 
 declare global {
   interface Window {
@@ -231,9 +240,11 @@ export default function App() {
     };
     window.addEventListener('resize', updateViewport);
     window.addEventListener('orientationchange', updateViewport);
+    const cleanupOrientation = syncDeviceOrientation(updateViewport);
     return () => {
       window.removeEventListener('resize', updateViewport);
       window.removeEventListener('orientationchange', updateViewport);
+      cleanupOrientation();
     };
   }, []);
 
@@ -248,6 +259,10 @@ export default function App() {
   const isLight =
     appSettings.appearance === 'light' ||
     (appSettings.appearance === 'system' && systemPrefersLight);
+
+  useEffect(() => {
+    void syncSystemBars(isLight);
+  }, [isLight]);
 
   const isCompactHeight = viewport.height < 690;
   const isNarrowWidth = viewport.width < 370;
@@ -270,6 +285,45 @@ export default function App() {
   const gameRecordedRef = useRef<boolean>(false);
   const announcedGameIdRef = useRef<string>('');
   const dealTimersRef = useRef<number[]>([]);
+  const lifecycleStateRef = useRef({
+    gameState,
+    appSettings,
+    isLight,
+  });
+
+  useEffect(() => {
+    lifecycleStateRef.current = { gameState, appSettings, isLight };
+  }, [gameState, appSettings, isLight]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      void hideNativeSplash();
+    }, 60);
+
+    const cleanupLifecycle = registerAppLifecycle({
+      onPause: () => {
+        suspendAudioForBackground();
+        const { gameState: latestGame } = lifecycleStateRef.current;
+        if (latestGame.phase === 'playing') {
+          saveMidGame(latestGame, observationsRef.current);
+          touchLastPlayed();
+        }
+      },
+      onResume: () => {
+        const { appSettings: latestSettings, isLight: latestIsLight } = lifecycleStateRef.current;
+        resumeAudioFromBackground();
+        void applyKeepScreenOn(latestSettings.keepScreenOn);
+        void syncSystemBars(latestIsLight);
+        void unlockToDeviceOrientation();
+        setViewport({ width: window.innerWidth, height: window.innerHeight });
+      },
+    });
+
+    return () => {
+      window.clearTimeout(t);
+      cleanupLifecycle();
+    };
+  }, []);
 
   useEffect(() => {
     saveSettings(appSettings);
@@ -515,7 +569,7 @@ export default function App() {
     setPermissions(next);
   }, [permissions.lastPlayedAt]);
 
-  // Startup Screen Animation (unchanged 500ms sorted reveal + Aurora color transition to Home)
+  // Startup Screen Animation (0.25s per letter reveal + 5s Aurora color transition to Home)
   const [startupPhase, setStartupPhase] = useState<
     'none' | 'typing-studio' | 'typing-game' | 'show-card' | 'aurora' | 'done'
   >('none');
@@ -543,7 +597,7 @@ export default function App() {
         window.clearInterval(interval);
         setStartupPhase('typing-game');
       }
-    }, 500);
+    }, 250);
     return () => window.clearInterval(interval);
   }, []);
 
@@ -562,7 +616,7 @@ export default function App() {
           window.clearInterval(interval);
           setStartupPhase('show-card');
         }
-      }, 500);
+      }, 250);
       return () => window.clearInterval(interval);
     }
   }, [startupPhase]);
@@ -578,7 +632,7 @@ export default function App() {
     if (startupPhase === 'aurora') {
       const timer = window.setTimeout(() => {
         setStartupPhase('done');
-      }, 1250);
+      }, 5000);
       return () => window.clearTimeout(timer);
     }
   }, [startupPhase]);
@@ -1708,6 +1762,11 @@ export default function App() {
     const build = gameState.builds.find((b) => b.id === gameState.selectedBuildId);
     if (!build) return;
 
+    if (build.owner === 'player1') {
+      showToast('You cannot step up your own build — only your opponent can step it up!');
+      return;
+    }
+
     if (!canStepUpBuild(build)) {
       showToast(
         'Cannot step up! Only builds formed from combining numbers (like 6+2 or 5+3) can be stepped up.'
@@ -1854,7 +1913,7 @@ export default function App() {
   return (
     <MotionConfig reducedMotion={appSettings.powerMode === 'battery_saver' ? 'always' : 'user'}>
       <div
-        className={`h-[100dvh] w-full flex flex-col items-center font-sans selection:bg-emerald-500/30 overflow-hidden relative ${
+        className={`h-full w-full flex flex-col items-center font-sans selection:bg-emerald-500/30 overflow-hidden relative ${
           isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-200'
         }`}
       >
@@ -1921,15 +1980,25 @@ export default function App() {
                 <div className="absolute inset-0 pointer-events-none overflow-hidden">
                   <motion.div
                     initial={{ opacity: 0, x: '-35%', y: '-15%', scale: 0.9 }}
-                    animate={{ opacity: [0, 0.95, 0], x: '25%', y: '10%', scale: 1.25 }}
-                    transition={{ duration: 1.25, ease: 'easeInOut' }}
-                    className="absolute -inset-24 bg-gradient-to-tr from-emerald-500/50 via-cyan-400/45 to-violet-500/55 blur-3xl"
+                    animate={{
+                      opacity: [0, 0.95, 0.75, 0.9, 0],
+                      x: ['-35%', '5%', '25%', '-10%', '30%'],
+                      y: ['-15%', '8%', '-5%', '12%', '10%'],
+                      scale: [0.9, 1.15, 1.25, 1.1, 1.3],
+                    }}
+                    transition={{ duration: 5, ease: 'easeInOut' }}
+                    className="absolute -inset-24 bg-gradient-to-tr from-emerald-500/55 via-cyan-400/50 to-violet-500/60 blur-3xl"
                   />
                   <motion.div
                     initial={{ opacity: 0, x: '35%', y: '20%', scale: 0.95 }}
-                    animate={{ opacity: [0, 0.85, 0], x: '-25%', y: '-15%', scale: 1.2 }}
-                    transition={{ duration: 1.25, ease: 'easeInOut' }}
-                    className="absolute -inset-24 bg-gradient-to-bl from-teal-400/45 via-fuchsia-500/35 to-emerald-400/50 blur-3xl"
+                    animate={{
+                      opacity: [0, 0.85, 0.95, 0.7, 0],
+                      x: ['35%', '-5%', '-25%', '15%', '-30%'],
+                      y: ['20%', '-8%', '10%', '-12%', '-15%'],
+                      scale: [0.95, 1.2, 1.1, 1.25, 1.2],
+                    }}
+                    transition={{ duration: 5, ease: 'easeInOut' }}
+                    className="absolute -inset-24 bg-gradient-to-bl from-teal-400/50 via-fuchsia-500/40 to-emerald-400/55 blur-3xl"
                   />
                 </div>
               )}
@@ -1945,16 +2014,16 @@ export default function App() {
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
-              className={`h-[100dvh] flex flex-col items-center justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 overflow-hidden ${
+              className={`h-full flex flex-col items-center justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] overflow-y-auto ${
                 isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-100'
               }`}
             >
-              <div className="text-center mt-1 sm:mt-2">
+              <div className="text-center mt-1 shrink-0">
                 <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">
                   V1.0.0 Aurora
                 </span>
                 <h1
-                  className={`text-2xl sm:text-3xl font-black italic tracking-tighter mt-1 ${
+                  className={`text-2xl sm:text-3xl font-black italic tracking-tighter mt-0.5 ${
                     isLight ? 'text-slate-900' : 'text-white'
                   }`}
                 >
@@ -1962,23 +2031,27 @@ export default function App() {
                 </h1>
               </div>
 
-              <div className="relative w-full aspect-[2/3] max-w-[140px] sm:max-w-[180px] md:max-w-[205px] bg-white rounded-2xl shadow-2xl flex flex-col items-center justify-between p-3 sm:p-4 border-2 border-gray-200 select-none">
-                <div className="self-start text-red-600 font-black text-2xl leading-none">10</div>
-                <div className="flex flex-col items-center">
-                  <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
-                    Top Dice
-                  </span>
-                  <div className="text-6xl text-red-600 leading-none my-1">♦</div>
-                  <span className="text-[11px] font-black uppercase tracking-widest text-slate-900">
-                    Top Dice
-                  </span>
-                </div>
-                <div className="self-end text-red-600 font-black text-2xl leading-none rotate-180">
-                  10
+              <div className="flex-1 min-h-0 w-full flex items-center justify-center py-2">
+                <div className="relative h-full max-h-[210px] sm:max-h-[260px] md:max-h-[290px] w-auto aspect-[2/3] bg-white rounded-2xl shadow-2xl flex flex-col items-center justify-between p-3 sm:p-4 border-2 border-gray-200 select-none">
+                  <div className="self-start text-red-600 font-black text-xl sm:text-2xl leading-none">
+                    10
+                  </div>
+                  <div className="flex flex-col items-center">
+                    <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-widest text-slate-900">
+                      Top Dice
+                    </span>
+                    <div className="text-5xl sm:text-6xl text-red-600 leading-none my-1">♦</div>
+                    <span className="text-[10px] sm:text-[11px] font-black uppercase tracking-widest text-slate-900">
+                      Top Dice
+                    </span>
+                  </div>
+                  <div className="self-end text-red-600 font-black text-xl sm:text-2xl leading-none rotate-180">
+                    10
+                  </div>
                 </div>
               </div>
 
-              <div className="w-full space-y-2 mb-1">
+              <div className="w-full space-y-2 shrink-0">
                 {savedMidGame && (
                   <button
                     onClick={resumeSavedGame}
@@ -2082,7 +2155,7 @@ export default function App() {
               initial={{ opacity: 0, x: 40 }}
               animate={{ opacity: 1, x: 0 }}
               exit={{ opacity: 0, x: -40 }}
-              className="h-[100dvh] flex flex-col justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 overflow-hidden"
+              className="h-full flex flex-col justify-between w-full max-w-md sm:max-w-lg md:max-w-xl p-4 sm:p-6 pb-[max(1.25rem,env(safe-area-inset-bottom))] overflow-y-auto"
             >
               {/* Header with Back */}
               <div>
@@ -2243,7 +2316,7 @@ export default function App() {
               key="game"
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
-              className="h-[100dvh] w-full max-w-md sm:max-w-lg md:max-w-2xl flex flex-col justify-between px-2.5 py-1.5 sm:p-4 overflow-hidden"
+              className="h-full w-full max-w-md sm:max-w-lg md:max-w-2xl flex flex-col justify-between px-2.5 py-1.5 sm:p-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] overflow-hidden"
             >
               {/* Header */}
               <header className="w-full flex justify-between items-center py-1 shrink-0">

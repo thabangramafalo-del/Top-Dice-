@@ -589,13 +589,14 @@ export function chooseAiMove(
       (handCard.rank === 'A' || (handCard.rank === '2' && handCard.suit === 'Spades'))
     ) {
       for (const b of builds) {
+        if (b.owner === 'player2') continue; // Cannot step up own build; only opponent's build
         if (!canStepUpBuild(b)) continue;
         const newTarget = b.targetValue + handCard.value;
         if (newTarget > 10) continue;
         const ownMatchingBuild = builds.find(
           (x) => x.id !== b.id && x.owner === 'player2' && x.targetValue === newTarget
         );
-        if (b.owner !== 'player2' && aiHasBuild && !ownMatchingBuild) continue;
+        if (aiHasBuild && !ownMatchingBuild) continue;
         const hasTarget = hand.some((c) => c.id !== handCard.id && c.value === newTarget);
         if (!hasTarget) continue;
 

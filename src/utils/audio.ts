@@ -10,6 +10,7 @@ declare global {
       vibrate?: (ms: number) => void;
       setKeepScreenOn?: (enabled: boolean) => void;
       requestPermissions?: () => void;
+      setSystemBarsTheme?: (isLight: boolean) => void;
     };
   }
 }
@@ -170,6 +171,27 @@ export const setMusicEnabled = (enabled: boolean) => {
     musicIntervalId = null;
   }
   if (enabled) {
+    playMusicChord();
+    musicIntervalId = window.setInterval(playMusicChord, 2600);
+  }
+};
+
+export const suspendAudioForBackground = () => {
+  if (musicIntervalId !== null) {
+    window.clearInterval(musicIntervalId);
+    musicIntervalId = null;
+  }
+  stopSpeech();
+  if (audioCtx && audioCtx.state === 'running') {
+    audioCtx.suspend().catch(() => {});
+  }
+};
+
+export const resumeAudioFromBackground = () => {
+  if (audioCtx && audioCtx.state === 'suspended' && (soundEnabled || musicEnabled)) {
+    audioCtx.resume().catch(() => {});
+  }
+  if (musicEnabled && musicIntervalId === null) {
     playMusicChord();
     musicIntervalId = window.setInterval(playMusicChord, 2600);
   }

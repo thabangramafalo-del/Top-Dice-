@@ -95,7 +95,7 @@ export const HowToPlay: React.FC<{ onBack: () => void; isLight?: boolean }> = ({
         'Combine your hand card with floor cards to build a target value you already hold in hand so you can capture it later.',
       highlights: [
         'Packing Order: Base card goes first, then each pair stays grouped (e.g., 7 base, then 4 3, then 5 2).',
-        'Step Up: Only builds made of combining numbers (like 6+2 or 5+3) can step up using an Ace (+1) or 2 of Spades (+2).',
+        "Step Up: You cannot step up your own build—only your opponent's combined-number build (like 6+2 or 5+3) using an Ace (+1) or 2 of Spades (+2).",
         'You must hold a card matching the final build number in your hand.',
       ],
       visual: (
@@ -194,7 +194,7 @@ export const HowToPlay: React.FC<{ onBack: () => void; isLight?: boolean }> = ({
       exit={{ opacity: 0 }}
       onTouchStart={handleTouchStart}
       onTouchEnd={handleTouchEnd}
-      className={`h-[100dvh] w-full max-w-lg flex flex-col justify-between p-4 sm:p-6 overflow-hidden ${
+      className={`h-full w-full max-w-lg flex flex-col justify-between p-4 sm:p-6 pb-[max(1rem,env(safe-area-inset-bottom))] overflow-hidden ${
         isLight ? 'bg-slate-100 text-slate-900' : 'bg-slate-950 text-slate-100'
       }`}
     >

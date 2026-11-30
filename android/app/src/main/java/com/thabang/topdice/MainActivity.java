@@ -3,11 +3,13 @@ package com.thabang.topdice;
 import android.Manifest;
 import android.content.Context;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
+import android.view.View;
 import android.view.WindowManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.WebSettings;
@@ -15,6 +17,11 @@ import android.webkit.WebView;
 import androidx.activity.OnBackPressedCallback;
 import androidx.core.app.ActivityCompat;
 import androidx.core.content.ContextCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 import com.getcapacitor.BridgeActivity;
 import java.util.ArrayList;
 import java.util.List;
@@ -23,11 +30,25 @@ import java.util.Locale;
 public class MainActivity extends BridgeActivity {
     private TextToSpeech tts;
     private boolean ttsReady = false;
+    private boolean currentIsLight = false;
     private static final int PERMISSION_REQUEST_CODE = 1001;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        View rootView = findViewById(android.R.id.content);
+        if (rootView != null) {
+            ViewCompat.setOnApplyWindowInsetsListener(rootView, (v, windowInsets) -> {
+                Insets insets = windowInsets.getInsets(
+                        WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                );
+                v.setPadding(insets.left, insets.top, insets.right, insets.bottom);
+                return WindowInsetsCompat.CONSUMED;
+            });
+            ViewCompat.requestApplyInsets(rootView);
+        }
+        applySystemBarsTheme(currentIsLight);
 
         tts = new TextToSpeech(this, status -> {
             if (status == TextToSpeech.SUCCESS) {
@@ -66,6 +87,46 @@ public class MainActivity extends BridgeActivity {
                 }
             }
         });
+    }
+
+    @SuppressWarnings("deprecation")
+    private void applySystemBarsTheme(boolean isLight) {
+        currentIsLight = isLight;
+        runOnUiThread(() -> {
+            int bgColor = Color.parseColor(isLight ? "#f1f5f9" : "#020617");
+            View rootView = findViewById(android.R.id.content);
+            if (rootView != null) {
+                rootView.setBackgroundColor(bgColor);
+            }
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                getWindow().setStatusBarColor(bgColor);
+                getWindow().setNavigationBarColor(bgColor);
+            }
+            WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(getWindow(), getWindow().getDecorView());
+            if (controller != null) {
+                controller.setAppearanceLightStatusBars(isLight);
+                controller.setAppearanceLightNavigationBars(isLight);
+            }
+        });
+    }
+
+    @Override
+    public void onPause() {
+        if (tts != null) {
+            tts.stop();
+        }
+        super.onPause();
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        applySystemBarsTheme(currentIsLight);
+        View rootView = findViewById(android.R.id.content);
+        if (rootView != null) {
+            ViewCompat.requestApplyInsets(rootView);
+        }
     }
 
     @Override
@@ -116,6 +177,11 @@ public class MainActivity extends BridgeActivity {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 }
             });
+        }
+
+        @JavascriptInterface
+        public void setSystemBarsTheme(boolean isLight) {
+            applySystemBarsTheme(isLight);
         }
 
         @JavascriptInterface
